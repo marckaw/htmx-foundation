@@ -1,0 +1,49 @@
+{#- The page shell. Extend it from the app's own base template, or directly from a page:
+
+      {% extends "htmx_foundation/shell.html" %}
+      {% block nav_links %}<a href="/items" class="{{ 'active' if active_tab == 'items' else '' }}">Items</a>{% endblock %}
+      {% block content %}...{% endblock %}
+
+    Values come from the `shell` mapping given to configure_templates(). The navigation drawer and the log-out button
+    show only when configure_templates()'s `signed_in(request)` is true (default: the session's `authenticated` key).
+    Blocks: title, head (the app's stylesheet and extra tags), body_attrs (attributes on <body>, each with a leading
+    space), nav_links, main_class (the <main> element's class), content, scripts (after the toast). -#}
+{% from "ui/components.html" import toast %}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{% block title %}{{ shell.app_name }}{% endblock %}</title>
+<link rel="manifest" href="{{ shell.manifest_url }}">
+<meta name="theme-color" content="{{ shell.theme_color }}">
+<link rel="icon" href="{{ shell.icon_url }}">
+<link rel="apple-touch-icon" href="{{ shell.icon_url }}">
+{{ foundation_assets("css") }}
+{% block head %}{% endblock %}
+<script src="{{ shell.htmx_url }}"></script>
+{{ foundation_assets("js") }}
+</head>
+<body{% block body_attrs %}{% endblock %}>
+{% if shell_signed_in(request) %}
+<header class="topbar">
+  <button type="button" class="menu-toggle" id="menu-toggle" aria-label="Menu" aria-expanded="false" aria-controls="site-nav">
+    <span></span><span></span><span></span>
+  </button>
+  <a class="brand" href="{{ shell.home_url }}">{{ shell.app_name }}</a>
+</header>
+<div class="nav-overlay" id="nav-overlay" hidden></div>
+<nav class="site-nav" id="site-nav" aria-label="Primary navigation" inert>
+  {% block nav_links %}{% endblock %}
+  <form method="post" action="{{ shell.logout_url }}" class="logout-form">
+    <button type="submit" class="link-button">Log out</button>
+  </form>
+</nav>
+{% endif %}
+<main class="{% block main_class %}{% endblock %}">
+{% block content %}{% endblock %}
+</main>
+{{ toast() }}
+{% block scripts %}{% endblock %}
+</body>
+</html>

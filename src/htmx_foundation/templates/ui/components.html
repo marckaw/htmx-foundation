@@ -1,0 +1,126 @@
+{# Foundation v0.4. Attribute maps accept HTML/HTMX/data attributes via xmlattr. #}
+{% macro icon_action(symbol, label, attrs={}) -%}
+<button type="button" class="icon-button" aria-label="{{ label }}" title="{{ label }}"{{ attrs|xmlattr }}>{{ symbol }}</button>
+{%- endmacro %}
+
+{% macro badge(text, tone='', attrs={}) -%}
+<span class="badge{{ ' badge--' + tone if tone else '' }}"{{ attrs|xmlattr }}>{{ text }}</span>
+{%- endmacro %}
+
+{# Renders nothing for empty text unless it is a target (has an id), so an
+   empty notice never leaves a margin or border behind. #}
+{% macro notice(text, error=false, attrs={}) -%}
+{%- if text or attrs.get('id') -%}
+<p class="notice{{ ' notice--error' if error else '' }}" role="{{ 'alert' if error else 'status' }}"{{ attrs|xmlattr }}>{{ text }}</p>
+{%- endif -%}
+{%- endmacro %}
+
+{# variant: '' (bordered), 'flat' (borderless inline toggle) or 'section'
+   (ruled section header). footer=false drops the Done button for panels that
+   close some other way. #}
+{% macro disclosure(title, attrs={}, variant='', footer=true) -%}
+<details class="disclosure{{ ' disclosure--' + variant if variant else '' }}"{{ attrs|xmlattr }}>
+  <summary>{{ title }}</summary>
+  <div class="disclosure-panel">
+    {{ caller() }}
+    {% if footer %}<div class="panel-footer"><button type="button" class="secondary compact" data-disclosure-close>Done</button></div>{% endif %}
+  </div>
+</details>
+{%- endmacro %}
+
+{# options: (value, label) or (value, label, attrs) tuples. With `name` each
+   choice is a submit button (name=value) so it works inside a form or an
+   hx-post form; without it the buttons are type=button for scripts. #}
+{% macro segmented(label, options, value='', name='', attrs={}) -%}
+<div class="segmented" role="group" aria-label="{{ label }}"{{ attrs|xmlattr }}>
+  {%- for option in options %}
+  <button type="{{ 'submit' if name else 'button' }}" class="secondary compact"{% if name %} name="{{ name }}"{% endif %} value="{{ option[0] }}" aria-pressed="{{ 'true' if option[0] == value else 'false' }}"{{ (option[2] if option|length > 2 else {})|xmlattr }}>{{ option[1] }}</button>
+  {%- endfor %}
+</div>
+{%- endmacro %}
+
+{# Floating menu. The call block is the panel content (buttons, forms, checkbox
+   labels). summary_class styles the trigger; give an icon-only trigger an
+   aria-label via summary_attrs. #}
+{% macro dropdown(label, attrs={}, summary_class='button secondary compact', summary_attrs={}) -%}
+<details class="dropdown"{{ attrs|xmlattr }}>
+  <summary class="{{ summary_class }}"{{ summary_attrs|xmlattr }}>{{ label }}</summary>
+  <div class="dropdown-panel">{{ caller() }}</div>
+</details>
+{%- endmacro %}
+
+{# Text input with suggestions. options: strings or (value, label) tuples.
+   Pass id for a stable field id; add data-suggest-url in attrs to fetch JSON
+   suggestions instead. browse=true (datalist only) adds a toggle and lists every
+   option on focus, so the field doubles as a dropdown. #}
+{% macro combobox_input(name, value='', options=[], id='', attrs={}, browse=false) -%}
+{%- set field_id = id or name -%}
+{%- if browse %}<div class="combobox combobox--browse">{% endif -%}
+<input type="text" id="{{ field_id }}" name="{{ name }}" value="{{ value }}" data-combobox{% if browse %} data-combobox-browse{% endif %} list="{{ field_id }}-options" autocomplete="off"{{ attrs|xmlattr }}>
+{%- if browse %}<button type="button" class="icon-button combobox-toggle" aria-label="Show all options" title="Show all options" tabindex="-1">&#9662;</button></div>{% endif %}
+<datalist id="{{ field_id }}-options">
+  {%- for option in options %}
+  {%- if option is string %}<option value="{{ option }}">
+  {%- else %}<option value="{{ option[0] }}" label="{{ option[1] }}">{% endif %}
+  {%- endfor %}
+</datalist>
+{%- endmacro %}
+
+{# The global toast region (a fixed overlay, never in page flow). ui.js fills it
+   through ui.notify(...) and `HX-Trigger: {"notify": ...}`. Put it once in the shell. #}
+{% macro toast() -%}
+<div id="request-feedback" class="toast-region" role="status" aria-live="polite" hidden></div>
+{%- endmacro %}
+
+{# A labelled form field: visible label, control, optional hint. The call block
+   is the control; pass its id as `control_id`. #}
+{% macro field(label, control_id, hint='', attrs={}) -%}
+<div class="form-field"{{ attrs|xmlattr }}>
+  <label for="{{ control_id }}">{{ label }}</label>
+  {{ caller() }}
+  {%- if hint %}<span class="hint">{{ hint }}</span>{% endif %}
+</div>
+{%- endmacro %}
+
+{# The one filter pattern for list pages: `search` (the search input markup,
+   build it with {% set search %}…{% endset %}) stays visible; the call block
+   (selects, pill-nav, segmented) folds into "Filters & sort (n)". `attrs` go on
+   the form, e.g. hx-get / hx-target / hx-trigger. count = active filters; pass
+   count_id when an htmx response refreshes the count out of band. #}
+{% macro filter_disclosure(count=0, search='', label='Filters & sort', attrs={}, open=false, count_id='') -%}
+<form class="filter-bar" method="get"{{ attrs|xmlattr }}>
+  {{ search }}
+  <details class="disclosure filter-disclosure"{% if open %} open{% endif %}>
+    <summary><span>{{ label }}</span><span class="filter-count"{% if count_id %} id="{{ count_id }}"{% endif %}>{% if count %}({{ count }}){% endif %}</span></summary>
+    <div class="disclosure-panel">{{ caller() }}</div>
+  </details>
+</form>
+{%- endmacro %}
+
+{# A photo carousel. The call block holds the slides, built with carousel_slide(). It scrolls and swipes
+   without JS; carousel.js adds the counter, previous/next, thumbnails and a full-screen viewer. #}
+{% macro carousel(id, label, attrs={}) -%}
+<div class="carousel" id="{{ id }}" data-carousel role="group" aria-roledescription="carousel" aria-label="{{ label }}"{{ attrs|xmlattr }}>
+  <ul class="carousel-track" tabindex="0">{{ caller() }}</ul>
+</div>
+{%- endmacro %}
+
+{# One slide. `src` is the picture in the strip, `full` the one in the viewer (default `src`), `thumb` the
+   small one in the thumbnail strip (default `src`). The call block is the viewer's caption and actions:
+   a <template>, so its forms exist only while that photo is open. #}
+{% macro carousel_slide(src, alt, full='', thumb='', width=0, height=0) -%}
+<li class="carousel-slide" data-thumb="{{ thumb or src }}">
+  <a href="{{ full or src }}" target="_blank" rel="noopener"><img src="{{ src }}" alt="{{ alt }}" loading="lazy"{% if width and height %} width="{{ width }}" height="{{ height }}"{% endif %}></a>
+  <template class="carousel-info">{{ caller() }}</template>
+</li>
+{%- endmacro %}
+
+{# Link-based page switcher (.pill-nav). `items` is a list of (key, text, href); the item whose key equals
+   `current` gets aria-current="page". Each pill is its own page, so nothing is hidden or scrolled to. #}
+{% macro pill_nav(items, current, label='Sections') -%}
+<nav class="pill-nav" aria-label="{{ label }}">
+  {% for key, text, href in items %}
+  <a href="{{ href }}"{% if key == current %} aria-current="page"{% endif %}>{{ text }}</a>
+  {% endfor %}
+</nav>
+{%- endmacro %}

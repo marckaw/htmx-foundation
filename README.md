@@ -1,0 +1,263 @@
+# htmx-foundation
+
+CSS, JavaScript and Jinja components for server-rendered web apps built on FastAPI (or any Starlette app), Jinja2 and
+[HTMX](https://htmx.org), ready to install as a PWA.
+
+It gives a small family of apps one look and one set of interaction rules without a front-end build: a page shell with a
+navigation drawer, a token-based stylesheet, Jinja macros for the common controls, and a few dependency-free scripts that
+make HTMX pages behave well on a phone (scroll position kept across swaps and page trips, focus restored, toasts, a
+reload after a long absence, outbox scheduling for offline writes). Your app keeps its own palette, layouts and worker.
+
+The package serves the files itself, so upgrading is a version bump, and a command checks that your service worker
+still matches.
+
+Requires Python 3.12 or newer. Dependencies: `jinja2`, `starlette`. HTMX is not included; serve your own copy.
+
+```
+pip install htmx-foundation
+pip install "htmx-foundation[testing]"   # Playwright, for the test helpers
+```
+
+## Wire it up
+
+```python
+from fastapi import FastAPI
+from fastapi.templating import Jinja2Templates
+from starlette.middleware.sessions import SessionMiddleware
+from htmx_foundation import configure_templates, static_files
+
+app = FastAPI()
+app.add_middleware(SessionMiddleware, secret_key="change me")
+
+# Your own files first, the package's behind them, from one mount.
+app.mount("/static", static_files("app/static"), name="static")
+
+templates = configure_templates(
+    Jinja2Templates(directory="app/templates"),
+    shell={"app_name": "Notes", "theme_color": "#2e7d4f", "icon_url": "/static/icons/icon-192.png"},
+)
+```
+
+`static_files(directory)` returns a Starlette `StaticFiles` that serves `directory` first and falls back to the package.
+The URLs stay plain: `/static/css/foundation.css`, `/static/js/ui.js`. A file of yours with the same name hides the
+packaged one (see "Check in CI").
+
+`configure_templates(templates, shell, *, signed_in=session_signed_in)` puts your templates first and the package's
+behind them, and adds these globals:
+
+| Global | Value |
+| --- | --- |
+| `shell` | the shell values (below) |
+| `shell_signed_in(request)` | the `signed_in` test the shell uses for its navigation |
+| `foundation_version` | the installed version |
+| `foundation_asset(path)` | `/static/<path>?v=<version>` |
+| `foundation_assets(kind="all")` | the `<link>` and `<script>` tags, `kind` `"css"`, `"js"` or `"all"` |
+
+Shell values (all optional; defaults in `htmx_foundation.DEFAULT_SHELL`; an unknown key raises `ValueError`):
+
+| Key | Default | Used for |
+| --- | --- | --- |
+| `app_name` | `App` | title and the brand link |
+| `theme_color` | `#ffffff` | `<meta name="theme-color">` |
+| `manifest_url` | `/manifest.json` | the web app manifest |
+| `icon_url` | `/static/icons/icon-192.png` | favicon and Apple touch icon |
+| `htmx_url` | `/static/js/htmx.min.js` | your HTMX script |
+| `home_url` | `/` | the brand link |
+| `logout_url` | `/logout` | the log-out form's action (POST) |
+
+## The shell
+
+```jinja
+{% extends "htmx_foundation/shell.html" %}
+{% block title %}Notes{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/css/app.css?v=3">{% endblock %}
+{% block nav_links %}
+  <a href="/notes" class="{{ 'active' if active_tab == 'notes' else '' }}">Notes</a>
+  <a href="/settings" class="{{ 'active' if active_tab == 'settings' else '' }}">Settings</a>
+{% endblock %}
+{% block content %}<h1>Notes</h1>{% endblock %}
+```
+
+Blocks: `title`, `head` (your stylesheet and extra tags, after the foundation stylesheet), `body_attrs` (attributes on
+`<body>`, each with a leading space, such as ` data-role="viewer"`), `nav_links`, `main_class` (the class of `<main>`),
+`content`, and `scripts` (after the toast, before `</body>`; put an offline banner or your own scripts here). The shell
+loads the stylesheet, your `head`, htmx, then the foundation scripts, and puts `{{ toast() }}` after `</main>`.
+
+The shell renders the topbar, the drawer (`inert` while closed) and the log-out button only when `signed_in(request)`
+is true. The default, `session_signed_in`, reads `request.session["authenticated"]` (set it at login with
+`SessionMiddleware`; without a session the page renders signed out). Pass your own test for another scheme:
+
+```python
+configure_templates(templates, shell, signed_in=lambda request: request.state.user is not None)
+configure_templates(templates, shell, signed_in=lambda request: True)   # the app is behind its own gate
+```
+
+Define your palette with CSS custom properties in your own stylesheet. At least `--bg`, `--surface`, `--text`, `--muted`,
+`--border`, `--accent`, `--accent-text`, `--danger`, `--warning` and `--success`, for light and dark. Optionally
+`--danger-text` (the foreground on a filled danger button).
+
+## Components
+
+Import the macros from `ui/components.html`:
+
+```jinja
+{% from "ui/components.html" import badge, notice, field, disclosure, segmented, dropdown, combobox_input,
+   pill_nav, filter_disclosure, icon_action, carousel, carousel_slide, toast %}
+```
+
+| Macro | Renders |
+| --- | --- |
+| `badge(text, tone, attrs)` | a compact outlined label; tones `accent`, `success`, `warning`, `danger`, `muted` |
+| `notice(text, error, attrs)` | an inline message; renders nothing when empty unless it has an `id` |
+| `toast()` | the fixed feedback region the shell includes |
+| `field(label, control_id, hint, attrs)` | a labelled form field wrapper (call block) |
+| `disclosure(title, attrs, variant, footer)` | a `<details>` panel (call block) with a Done footer; variants `flat`, `section` |
+| `segmented(label, options, value, name, attrs)` | exclusive-choice buttons with `aria-pressed` |
+| `dropdown(label, attrs, ...)` | a `<details>` menu whose panel stays inside the viewport (call block) |
+| `combobox_input(name, value, options, id, attrs, browse)` | an input with suggestions from a `<datalist>` |
+| `pill_nav(items, current, label)` | link-based filtering; `items` are `(key, text, href)` |
+| `filter_disclosure(count, search, label, ...)` | a visible search plus a folded "Filters & sort (n)" panel (call block) |
+| `icon_action(symbol, label, attrs)` | an icon-only button with an accessible label |
+| `carousel(id, label)` / `carousel_slide(src, alt, ...)` | a scroll-snap photo strip with a lightbox (both call blocks; slides inside the carousel) |
+
+Macros that take `attrs` render it with Jinja's `xmlattr`. Keep `class`, `type`, `role` and labels, which the macro owns,
+out of it.
+
+## Styles
+
+`foundation.css` owns the shell, controls, cards, badges, disclosures, toasts, forms, tables and the vertical rhythm.
+Your stylesheet owns the palette and the domain layouts. Rules worth knowing:
+
+- **Spacing is gaps, never margins.** `main` is a flex column with a gap, and so are sections, forms, cards and panels:
+  16px between page blocks, 12px inside a section or form, 8px inside a card, 4px between a label and its meta. `h1`-`h6`, `p`, `ul`, `dl`,
+  `figure`, `pre` and `hr` have no margin. Put free text in `.prose`. Empty containers (`.badge-list`, `.form-actions`,
+  `.card-list`, an empty `.notice`) render nothing and take no gap.
+- **Controls share one height system**: 40/32px on desktop, 40/36px on a phone or coarse pointer, inputs matching
+  buttons, every tappable control with an invisible 44px hit area. Don't add your own `::before` to buttons, summaries or
+  nav links.
+- **Buttons**: primary by default; `.secondary`, `.danger`, `.quiet`, `.compact`, `.icon-button`, `.link-button`,
+  `.split-button`, and toned outlines `.tone-warning`, `.tone-success`, `.tone-danger`.
+- **State language**: a chosen value is filled accent (`aria-pressed="true"`, `[aria-current]`, `.selected`); a current
+  or highlighted one is the accent tint `--tint` (`.site-nav a.active`, `.card.is-selected`, `input.row-select:checked`).
+- **Layout helpers**: `.section`, `.section-title`, `.eyebrow`, `.stack`, `.stack--tight`, `.card`, `.card--compact`,
+  `.card--warning`, `.card--danger`, `.card-grid`, `.auto-grid`, `.card-row`, `.field-row`, `.input-group`,
+  `.divided-list`, `.detail-grid`, `.chip`, `.callout`, `.code-block`, `.check-options`, `.slot` (hidden while nothing
+  visible is inside), `main.page--wide` (1200px), `.visually-hidden`.
+- **Tables** scroll inside `.table-wrap`; `.table--stack` (cells with `data-label`) reflows to cards at 600px. The body
+  clips horizontal overflow, so an unwrapped wide table is cut, not scrollable.
+- **Dialogs** get base styling; in browsers that support it, an open modal dialog keeps the page behind it from scrolling.
+- `.offline-banner` and `.spinner` are shared.
+
+## Scripts
+
+All are dependency-free and use delegated events, so HTMX-replaced fragments need no re-initialization.
+
+- **`ui.js`**
+  - Disclosures and dropdowns: Escape closes the nearest open one; a swap keeps any `<details id>` that was open.
+  - Toasts: `window.ui.notify(message, {error, undo})`, or a response header `HX-Trigger: {"notify": "Saved"}` (or
+    `{"notify": {"value": "Approved", "undo": "/path"}}`; Undo POSTs the path through htmx). Confirmations fade after
+    4s; errors stay until dismissed or a later request succeeds.
+  - Request feedback: pending state on the triggering control; 4xx responses are not swapped unless the server sets
+    `X-UI-Partial: 1` (use it for rendered error partials). A `[data-feedback-scope]` or `[data-request-feedback]`
+    region keeps its message inline.
+  - Scroll anchoring across swaps: it records the screen position of the triggering element's id'd ancestors and
+    neighbours, and scrolls by the difference afterwards. After a deletion it anchors on what sits above. Give list items
+    stable `id`s. Set `htmx.config.defaultFocusScroll = false`.
+  - Focus restoration after a swap, by `id`, `data-focus-key` or `name`, falling back to the next card's first control.
+  - Poll guard: a background refresh (`hx-trigger="every 30s"` or `app:visible from:body`, GET only) is skipped while its
+    target holds a focused text field, a `[data-editing]` region or unsent input. Opt out with `data-poll-guard="off"`.
+    A recipe: `hx-get="/list" hx-trigger="every 30s [document.visibilityState=='visible'], app:visible from:body"
+    hx-select="#list" hx-swap="outerHTML"`.
+  - History: the htmx history cache is off and a history miss reloads, so Back and Forward always render a whole page.
+  - Return position: when a plain link or form leaves a page and the user comes back to it, the tapped control's id'd
+    ancestor is put back where it was and its `<details id>` reopened. Links inside `.topbar`, `nav`, `.drawer` or
+    `[data-fresh-nav]` open fresh. `window.ui.returning` is true on a restored page. A load-time `scrollIntoView` of your
+    own should check it. Don't call `scrollTo` or `scrollIntoView` from click handlers, or use `hx-swap` `show:`.
+  - Resume reload: a page hidden for 10 minutes or more reloads when it becomes visible again, unless the browser is
+    offline, the page did not load as a 200, an element has `data-no-resume-reload`, or a form field was edited. Otherwise
+    it fires `app:visible` on `body`.
+- **`menu.js`**: the drawer toggle; focus is trapped while open and restored on close; `--topbar-height` is measured, so
+  never hard-code the drawer's offset.
+- **`combobox.js`**: `input[data-combobox]` with a `<datalist>` (options may carry `label` and `data-meta`) or
+  `data-suggest-url` returning JSON `[{value, label?, meta?}]`. Keyboard support, `data-combobox-browse` for a typeable
+  dropdown, `data-combobox-multiple=","` for a separated list. It fires `input`, `change` and `combobox:select`; without
+  JavaScript the native datalist still works.
+- **`carousel.js`**: the counter, previous and next buttons, thumbnails and the lightbox dialog for `carousel` markup. A
+  caption block rendered by `carousel_slide` sits in a `<template>`; listen for `carousel:info` on the dialog to adjust it.
+- **`pwa-register.js`**: registers `/sw.js` (your worker, served from the site root) and asks the active worker to claim an uncontrolled page (`pwa:claim`).
+- **`outbox-sync.js`**: `outboxSync.create({name, flush, pending, onLoginExpired})` schedules replays of queued offline
+  writes: serialized passes, retries at 5/10/20/30 s, pauses while hidden or logged out, a 10 s POST deadline
+  (`outboxSync.postWithDeadline`). Your app keeps the storage and the acknowledgement rules. Create it at or after
+  `DOMContentLoaded`: the script is deferred.
+
+## PWA rules
+
+You own the manifest and the service worker. The package ships the files your worker must cache and the checks that
+keep it honest.
+
+0. `pwa-register.js` registers `/sw.js`, so serve your worker at that URL (a route that returns the file with
+   `Service-Worker-Allowed: /` if it lives under `/static`).
+1. Precache every packaged static file at its versioned URL, for example `/static/js/ui.js?v=0.9.1` (the list is
+   `htmx_foundation.static_paths()`), and your own HTMX copy. Do not rely on a CDN for a core script.
+2. Declare a cache version the command can bump: `const CACHE_NAME = "app-shell-v7";` or `const VERSION = "v7";`.
+3. Handle the claim request, or recovery after a first load does nothing:
+   `self.addEventListener("message", (e) => { if (e.data?.type === "pwa:claim") e.waitUntil(self.clients.claim()); });`
+4. Serve pages network-first, so the resume reload fetches fresh HTML.
+5. After every upgrade of this package, run `htmx-foundation adopt`. A version change always needs a new cache version.
+
+## The command line
+
+```
+htmx-foundation check <app-dir> --worker app/static/js/sw.js
+htmx-foundation adopt <app-dir> --worker app/static/js/sw.js
+```
+
+Options: `--templates` (default `app/templates`) and `--static` (default `app/static`), both relative to the app
+directory.
+
+`check` exits 1 and prints one line per problem:
+
+- a foundation URL in a template or the worker at a version other than the installed one;
+- a packaged static file missing from the worker's precache list;
+- no `CACHE_NAME` or `VERSION` declaration;
+- **an app file that shadows a packaged one** (an old `app/static/css/foundation.css`, an `app/templates/ui/components.html`).
+  The app's directories are searched first, so a leftover copy silently wins. Delete it.
+
+`adopt` rewrites foundation URLs to the installed version, adds missing precache entries to the worker's
+`PRECACHE_URLS` or `SHELL_ASSETS` array and bumps the cache version once. It refuses to overwrite a file with
+uncommitted changes (the app directory must be a git checkout), and writes nothing unless the whole change can be made.
+It does not delete shadowing files; `check` runs afterwards and lists them.
+
+### Check in CI
+
+```python
+def test_foundation_is_current():
+    from htmx_foundation import cli
+    assert cli.main(["check", ".", "--worker", "app/static/js/sw.js"]) == 0
+```
+
+## Test helpers
+
+`pip install "htmx-foundation[testing]"` adds Playwright. `htmx_foundation.testing` holds helpers for browser tests of
+your app; none of it is served or cached.
+
+- `layout_lint.assert_clean(page, coarse=False, ignore=(), label="")` runs `layout_lint.js`, a whitespace and touch-target
+  lint. Rules: `margin-in-gap`, `empty-box`, `overflow-x`, `hit-area`, `block-gap`. Run it over populated and empty states
+  at 320, 375, 768, 1024 and 1280px. `layout_lint.script_text()` returns the script for your own use.
+- `pwa_lifecycle`: service-worker lifecycle helpers (`capture_lifecycle`, `wait`, `wait_for_control`, `prepare_reconnect`,
+  `observe_claim`, and `ActivationRace`, which reproduces the navigation and activation race over real HTTP). Write a
+  Promise-returning predicate for `wait` as `async () => ...`: it is polled from Python.
+- `jump_check.sweep(page, url)`: uses each control on a page, one fresh load at a time, and fails if what was tapped moves.
+  Seed enough rows for the page to scroll, and give list items stable ids.
+
+This repository's own tests: `uv run pytest -q -m "not browser"` is the fast set; `uv run playwright install chromium`
+then `uv run pytest -q -m browser` drives real Chromium.
+
+## Versioning
+
+The version tracks the CSS, scripts and components together. A release that changes a file changes the URL's `?v=`,
+which is what makes installed apps fetch it. Read the changelog before upgrading, then run `adopt` and your tests.
+
+## License
+
+MIT.

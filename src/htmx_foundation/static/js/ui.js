@@ -1,0 +1,606 @@
+// Shared disclosure, dropdown and HTMX behaviour. Domain state and offline replay stay local.
+(function () {
+  // Back/Forward to a pushed URL is a real page load: the server renders the
+  // whole page from the URL, so controls and list can never disagree and an
+  // htmx snapshot or fragment can never be swapped into <body>.
+  if (window.htmx) {
+    htmx.config.historyCacheSize = 0;
+    htmx.config.refreshOnHistoryMiss = true;
+    // Scroll and focus are restored by the swap hooks below, never by htmx.
+    htmx.config.defaultFocusScroll = false;
+  }
+
+  const pending = new WeakSet();
+  const scopedTimers = new WeakMap();
+
+  // Global feedback is a fixed toast in #request-feedback (never in page flow);
+  // a [data-feedback-scope] region keeps its message inline next to the control.
+  function toastRegion() {
+    let region = document.getElementById('request-feedback');
+    if (!region) {
+      region = document.createElement('div');
+      region.id = 'request-feedback';
+      document.body.append(region);
+    }
+    region.setAttribute('aria-live', 'polite');
+    return region;
+  }
+  function removeToast(toast) {
+    clearTimeout(toast._timer);
+    const region = toast.parentElement;
+    toast.remove();
+    if (region && !region.querySelector('.toast')) region.hidden = true;
+  }
+  // notify(message, {error, undo, actions, sticky}): errors stay until dismissed (x) or a later
+  // request succeeds; confirmations fade after 4s, or 8s when they offer Undo
+  // (a path that is POSTed with htmx). `actions` adds buttons ({label, onClick, secondary});
+  // a `sticky` error also survives later successful requests (e.g. failed offline syncs).
+  function notify(message, { error = false, undo = '', actions = [], sticky = false } = {}) {
+    const region = toastRegion();
+    region.querySelectorAll(error ? '.toast--error' : '.toast:not(.toast--error)').forEach((old) => {
+      if (!error || old.firstChild.textContent === message) removeToast(old);
+    });
+    const toast = document.createElement('div');
+    toast.className = error ? 'toast toast--error' : 'toast';
+    toast.setAttribute('role', error ? 'alert' : 'status');
+    const text = document.createElement('span');
+    text.textContent = message;
+    toast.append(text);
+    if (undo || error || actions.length) {
+      const buttons = document.createElement('span');
+      buttons.className = 'toast-actions';
+      for (const action of actions) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = action.secondary ? 'secondary compact' : 'compact';
+        button.textContent = action.label;
+        button.addEventListener('click', () => { removeToast(toast); action.onClick?.(); });
+        buttons.append(button);
+      }
+      if (undo) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'secondary compact';
+        button.textContent = 'Undo';
+        button.dataset.toastUndo = undo;
+        buttons.append(button);
+      }
+      if (error) {
+        const close = document.createElement('button');
+        close.type = 'button';
+        close.className = 'icon-button';
+        close.setAttribute('aria-label', 'Dismiss');
+        close.dataset.toastClose = '';
+        close.textContent = '×';
+        buttons.append(close);
+      }
+      toast.append(buttons);
+    }
+    toast._sticky = sticky;
+    region.hidden = false;
+    region.append(toast);
+    if (!error) toast._timer = setTimeout(() => removeToast(toast), undo ? 8000 : 4000);
+    return toast;
+  }
+  window.ui = Object.assign(window.ui || {}, { notify, dismiss: removeToast });
+
+  document.addEventListener('click', (event) => {
+    const close = event.target.closest?.('[data-toast-close]');
+    if (close) { removeToast(close.closest('.toast')); return; }
+    const undo = event.target.closest?.('[data-toast-undo]');
+    if (!undo || !window.htmx) return;
+    const toast = undo.closest('.toast');
+    const done = () => removeToast(toast);
+    htmx.ajax('POST', undo.dataset.toastUndo, { source: undo, target: document.body, swap: 'none' }).then(done, done);
+  });
+
+  function scopedOutput(element) {
+    return element?.closest?.('[data-feedback-scope]')?.querySelector('[data-request-feedback]') || null;
+  }
+  function feedback(element, message, error = false) {
+    const output = scopedOutput(element);
+    if (!output) { notify(message, { error }); return; }
+    clearTimeout(scopedTimers.get(output));
+    output.hidden = false;
+    output.textContent = message;
+    output.classList.toggle('notice--error', error);
+    output.setAttribute('role', error ? 'alert' : 'status');
+    if (!error) scopedTimers.set(output, setTimeout(() => { output.hidden = true; }, 4000));
+  }
+  function clearError(element) {
+    const output = scopedOutput(element);
+    if (output) { if (output.classList.contains('notice--error')) output.hidden = true; return; }
+    document.querySelectorAll('#request-feedback .toast--error').forEach((toast) => { if (!toast._sticky) removeToast(toast); });
+  }
+
+  // Disclosures: a Done button closes, Escape closes and returns focus.
+  document.addEventListener('click', (event) => {
+    const close = event.target.closest('[data-disclosure-close]');
+    if (!close) return;
+    const details = close.closest('details');
+    if (!details) return;
+    details.open = false;
+    details.querySelector('summary')?.focus();
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    const details = event.target.closest('details[open]');
+    if (!details) return;
+    details.open = false;
+    details.querySelector('summary')?.focus();
+    event.preventDefault();
+  });
+
+  // Return position. Leaving a page by a plain link or form and coming
+  // back to it (Edit then Cancel or Save, a form that redirects to its own page)
+  // used to land at the top, at a #hash or at an app's start point. On leaving,
+  // the tapped control's id'd ancestors and neighbours and their screen tops are
+  // saved for that page (sessionStorage, 30 min); the next plain navigation back
+  // to the page reopens the <details id> the control was in and puts the first
+  // anchor that still exists back where it was. A return may add query
+  // parameters (?saved=1) but must keep the page's own. Links in the site
+  // navigation (.topbar, nav, .drawer, [data-fresh-nav]) open their page fresh;
+  // Back/Forward and reloads keep the browser's own position.
+  const RETURN_KEY = 'ui:return-positions';
+  const RETURN_MS = 30 * 60 * 1000;
+  const FRESH_NAV = '[data-fresh-nav], .topbar, nav, .drawer';
+  function readReturns() {
+    try { return JSON.parse(sessionStorage.getItem(RETURN_KEY) || '{}') || {}; } catch (err) { return {}; }
+  }
+  function writeReturns(map) {
+    try { sessionStorage.setItem(RETURN_KEY, JSON.stringify(map)); } catch (err) { /* storage unavailable */ }
+  }
+  function sameOriginUrl(href) {
+    try { const url = new URL(href, location.href); return url.origin === location.origin ? url : null; } catch (err) { return null; }
+  }
+  // Ids that locate `element` on the page, best first: it and its id'd
+  // ancestors, then the id'd siblings above and below each of those.
+  function returnAnchors(element) {
+    const chain = [];
+    for (let node = element; node && node !== document.body; node = node.parentElement) if (node.id) chain.push(node);
+    const ids = chain.map((node) => node.id);
+    chain.forEach((node) => {
+      for (const step of ['previousElementSibling', 'nextElementSibling']) {
+        let count = 0;
+        for (let sib = node[step]; sib && count < 2; sib = sib[step]) if (sib.id) { ids.push(sib.id); count += 1; }
+      }
+    });
+    return Array.from(new Set(ids)).slice(0, 12);
+  }
+  let lastTrigger = null;
+  function saveReturn() {
+    // A trigger tapped in the last minute (a slow form POST included), else what
+    // sits a third of the way down the screen (a script-driven navigation).
+    const recent = lastTrigger && Date.now() - lastTrigger.at < 60000 && lastTrigger.element?.isConnected ? lastTrigger.element : null;
+    const element = recent || document.elementFromPoint(innerWidth / 2, innerHeight / 3);
+    if (!element) return;
+    const tops = {};
+    returnAnchors(element).forEach((id) => {
+      const el = document.getElementById(id);
+      if (el?.getClientRects().length) tops[id] = Math.round(el.getBoundingClientRect().top);
+    });
+    const open = [];
+    for (let d = element.closest('details[id][open]'); d; d = d.parentElement?.closest('details[id][open]')) {
+      if (!d.matches('.dropdown')) open.push(d.id);
+    }
+    const map = readReturns();
+    map[location.pathname] = { search: location.search, tops, order: Object.keys(tops), open, y: Math.round(scrollY), at: Date.now() };
+    writeReturns(map);
+  }
+  function noteTrigger(element, href) {
+    const url = sameOriginUrl(href);
+    if (!url) return;
+    const samePage = url.pathname === location.pathname && url.search === location.search;
+    if (samePage && url.hash) return; // an in-page #link, not a navigation
+    if (element.closest(FRESH_NAV)) {
+      const map = readReturns();
+      map.fresh = { path: url.pathname, at: Date.now() };
+      writeReturns(map);
+      lastTrigger = { element: null, at: Date.now() }; // nothing to come back to
+      return;
+    }
+    lastTrigger = { element, at: Date.now() };
+    saveReturn();
+  }
+  document.addEventListener('click', (event) => {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const link = event.target.closest?.('a[href]');
+    if (!link || link.hasAttribute('download') || (link.target && link.target !== '_self')) return;
+    noteTrigger(link, link.href);
+  });
+  document.addEventListener('submit', (event) => {
+    if (event.defaultPrevented) return;
+    const form = event.target;
+    if ((form.getAttribute('target') || '_self') !== '_self') return;
+    // getAttribute: a field named "action" shadows form.action.
+    noteTrigger(event.submitter || form, event.submitter?.getAttribute('formaction') || form.getAttribute('action') || location.href);
+  });
+  // A script-driven navigation (location.assign) has no tapped control; save the reading position.
+  window.addEventListener('pagehide', (event) => { if (!event.persisted && !(lastTrigger && Date.now() - lastTrigger.at < 60000)) saveReturn(); });
+
+  function takeReturn() {
+    const map = readReturns();
+    const now = Date.now();
+    for (const key of Object.keys(map)) if (!(now - map[key]?.at < RETURN_MS)) delete map[key];
+    const saved = map[location.pathname];
+    const fresh = map.fresh?.path === location.pathname && now - map.fresh.at < 60000;
+    delete map[location.pathname];
+    if (map.fresh?.path === location.pathname) delete map.fresh;
+    writeReturns(map);
+    const type = performance.getEntriesByType?.('navigation')?.[0]?.type || 'navigate';
+    if (!saved || fresh || type !== 'navigate') return null;
+    const here = new URLSearchParams(location.search);
+    for (const [key, value] of new URLSearchParams(saved.search)) if (!here.getAll(key).includes(value)) return null;
+    return saved;
+  }
+  const returning = takeReturn();
+  // A restored page keeps its own id'd elements still; ids are page-unique, so the first live one wins.
+  function applyReturn() {
+    if (!returning) return false;
+    returning.open.forEach((id) => { const details = document.getElementById(id); if (details) details.open = true; });
+    const id = returning.order.find((key) => document.getElementById(key)?.getClientRects().length);
+    if (id) {
+      const delta = document.getElementById(id).getBoundingClientRect().top - returning.tops[id];
+      if (Math.abs(delta) > 1) window.scrollBy(0, delta);
+    } else if (returning.search === location.search) {
+      window.scrollTo(0, returning.y);
+    }
+    return true;
+  }
+  window.ui = Object.assign(window.ui || {}, { returning: !!returning });
+
+  // A URL hash that points at (or inside) a collapsed <details> opens it, so a
+  // redirect to /settings#section lands on the section that was just changed.
+  // A returning page opens it but keeps the restored position.
+  function openHashTarget(event) {
+    if (!location.hash) return;
+    let target = null;
+    try { target = document.getElementById(decodeURIComponent(location.hash.slice(1))); } catch (err) { return; }
+    for (let details = target?.closest('details'); details; details = details.parentElement?.closest('details')) details.open = true;
+    if (returning && event?.type === 'DOMContentLoaded') return;
+    target?.scrollIntoView({ block: 'start' });
+  }
+  // App scripts' own load-time scrolling (a start marker) runs first; the return position wins.
+  // The browser may still scroll to a #hash or shift the layout (images) while the page loads,
+  // so it is applied again on load unless the user has started scrolling.
+  let userScrolled = false;
+  ['wheel', 'touchstart', 'keydown', 'pointerdown'].forEach((type) => {
+    window.addEventListener(type, () => { userScrolled = true; }, { once: true, passive: true, capture: true });
+  });
+  document.addEventListener('DOMContentLoaded', (event) => {
+    openHashTarget(event);
+    if (applyReturn()) window.addEventListener('load', () => { if (!userScrolled) applyReturn(); }, { once: true });
+  });
+  window.addEventListener('hashchange', openHashTarget);
+
+  // Dropdowns: <details class="dropdown"> with a .dropdown-panel. The panel is
+  // moved to position:fixed on open and kept inside the visual viewport.
+  const dropdown = '.dropdown';
+  function closeDropdown(details, restoreFocus = false) {
+    details.open = false;
+    if (restoreFocus) details.querySelector('summary')?.focus({ preventScroll: true });
+  }
+  function placeDropdown(details) {
+    const menu = details.querySelector('.dropdown-panel');
+    if (!menu) return;
+    const trigger = details.querySelector('summary').getBoundingClientRect();
+    const viewport = window.visualViewport;
+    const left = viewport?.offsetLeft || 0;
+    const top = viewport?.offsetTop || 0;
+    const width = viewport?.width || innerWidth;
+    const bottom = top + (viewport?.height || innerHeight);
+    const headerBottom = document.querySelector('.topbar')?.getBoundingClientRect().bottom || top;
+    const inset = 12, gap = 4;
+    menu.style.position = 'fixed';
+    menu.style.maxWidth = `${Math.min(320, width - inset * 2)}px`;
+    menu.style.maxHeight = `${Math.max(44, bottom - Math.max(top, headerBottom) - inset * 2)}px`;
+    const size = menu.getBoundingClientRect();
+    menu.style.left = `${Math.max(left + inset, Math.min(trigger.right - size.width, left + width - size.width - inset))}px`;
+    const below = trigger.bottom + gap;
+    const above = trigger.top - gap - size.height;
+    menu.style.top = `${Math.max(Math.max(top, headerBottom) + inset, Math.min(below + size.height <= bottom - inset ? below : above, bottom - size.height - inset))}px`;
+  }
+  const openDropdowns = () => document.querySelectorAll(`${dropdown}[open]`);
+  document.addEventListener('toggle', (event) => {
+    const details = event.target;
+    if (!details.matches?.(dropdown) || !details.open) return;
+    openDropdowns().forEach((other) => { if (other !== details) closeDropdown(other); });
+    placeDropdown(details);
+  }, true);
+  document.addEventListener('click', (event) => {
+    openDropdowns().forEach((details) => { if (!details.contains(event.target)) closeDropdown(details); });
+    // Choosing a menu item (button or link) closes its menu; checkbox and field
+    // panels stay open while they are being filled in.
+    const item = event.target.closest?.('.dropdown-panel :is(button, a)');
+    if (item) closeDropdown(item.closest('.dropdown'));
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') openDropdowns().forEach((details) => closeDropdown(details, true));
+  });
+  window.addEventListener('resize', () => openDropdowns().forEach(placeDropdown));
+  window.addEventListener('scroll', (event) => {
+    if (event.target instanceof Element && event.target.closest('.dropdown-panel')) return;
+    openDropdowns().forEach((details) => closeDropdown(details));
+  }, true);
+  window.visualViewport?.addEventListener('resize', () => openDropdowns().forEach(placeDropdown));
+  window.visualViewport?.addEventListener('scroll', () => openDropdowns().forEach((details) => closeDropdown(details)));
+
+  // HTMX request feedback.
+  // Poll guard: a background refresh (`every Ns` or `app:visible`) never
+  // replaces a region the user is typing in, has unsent input in, or marked
+  // [data-editing]; it simply tries again on its next tick. Opt out with
+  // data-poll-guard="off". User-triggered and server-event refreshes are never skipped.
+  const TEXT_FIELD = 'input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="hidden"]), textarea, select, [contenteditable]';
+  function isEditing(target) {
+    if (!target?.querySelector) return false;
+    const active = document.activeElement;
+    if (active && target.contains(active) && active.matches(TEXT_FIELD)) return true;
+    if (target.matches('[data-editing]') || target.querySelector('[data-editing]')) return true;
+    return Array.from(target.querySelectorAll('input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="hidden"]), textarea'))
+      .some((field) => field.value !== field.defaultValue);
+  }
+  function isBackground(detail) {
+    const config = detail.requestConfig || {};
+    if (config.verb !== 'get') return false;
+    const type = config.triggeringEvent?.type;
+    if (type) return type === 'app:visible';
+    return /\bevery\b/.test(detail.elt?.getAttribute?.('hx-trigger') || '');
+  }
+  document.addEventListener('htmx:beforeRequest', (event) => {
+    if (event.defaultPrevented) return;
+    const element = event.detail.elt;
+    if (isBackground(event.detail) && !element.closest('[data-poll-guard="off"]') && isEditing(event.detail.target)) {
+      event.preventDefault();
+      return;
+    }
+    if (pending.has(element)) { event.preventDefault(); return; }
+    pending.add(element);
+    element.setAttribute('aria-busy', 'true');
+  });
+  // A response that itself raised an error toast (HX-Trigger notify with error) must not clear it.
+  function raisedError(xhr) {
+    try { return !!JSON.parse(xhr?.getResponseHeader('HX-Trigger') || '{}')?.notify?.error; } catch (err) { return false; }
+  }
+  document.addEventListener('htmx:afterRequest', (event) => {
+    const element = event.detail.elt;
+    pending.delete(element);
+    element.removeAttribute('aria-busy');
+    if (event.detail.failed) {
+      // A server-rendered error partial (X-UI-Partial) is its own message; a
+      // background poll that fails (offline, server restart) is silent and retries.
+      if (event.detail.xhr?.getResponseHeader('X-UI-Partial') !== '1' && !isBackground(event.detail)) {
+        feedback(element, 'Could not complete that action. Please try again.', true);
+      }
+    } else if ((event.detail.xhr?.status || 200) < 400 && !raisedError(event.detail.xhr)) {
+      // A 4xx the server opted in to (X-UI-Partial) is a refusal, not a success: it must not clear an error it just raised.
+      clearError(element);
+    }
+  });
+  document.addEventListener('htmx:sendError', (event) => {
+    if (isBackground(event.detail)) return;
+    feedback(event.detail.elt, 'Connection lost. Please try again when you are online.', true);
+  });
+  // A server error partial that sets `X-UI-Partial: 1` is swapped into its
+  // target even on 4xx; every other 4xx/5xx keeps htmx's default of no swap,
+  // so plain-text and JSON error bodies never replace live content.
+  document.addEventListener('htmx:beforeSwap', (event) => {
+    const xhr = event.detail.xhr;
+    if (xhr && xhr.status >= 400 && xhr.getResponseHeader('X-UI-Partial') === '1') {
+      event.detail.shouldSwap = true;
+      event.detail.isError = false;
+    }
+  });
+  // A swap replaces a whole region. Before it, record what the user is looking
+  // at; after it, put things back so nothing jumps:
+  //  - open <details id> stay open;
+  //  - scroll anchor: the triggering element's closest [id] (or, if that goes
+  //    away, its neighbours' ids) keeps its viewport position; a deletion
+  //    anchors on what sits above the removed element, so the page stays still
+  //    and the next card closes up into the gap under the pointer;
+  //  - focus goes back to the same control (by id, data-focus-key or name), else
+  //    the next card's first link/button, else the swap target.
+  const FOCUSABLE = 'a[href], button:not(:disabled), summary, [tabindex]:not([tabindex="-1"])';
+  const snapshots = new WeakMap();
+  function neighbourIds(element) {
+    const ids = [];
+    for (const step of ['nextElementSibling', 'previousElementSibling']) {
+      let count = 0;
+      for (let node = element[step]; node && count < 2; node = node[step]) {
+        if (node.id) { ids.push(node.id); count += 1; }
+      }
+    }
+    return ids;
+  }
+  // Ids to anchor on (and to find focus in), best first: the triggering element
+  // and its id'd ancestors up to the swap target, then the neighbours of each
+  // (a removed card's next card takes the focus; deletions anchor the scroll
+  // with deletionAnchorIds instead).
+  function anchorIds(detail) {
+    const target = detail.target;
+    const chain = [];
+    for (let node = detail.requestConfig?.elt || detail.elt; node && node !== document.body; node = node.parentElement) {
+      if (node.id) chain.push(node);
+      if (node === target) break;
+    }
+    if (target.id && !chain.includes(target)) chain.push(target);
+    const ids = chain.map((node) => node.id);
+    chain.forEach((node) => neighbourIds(node).forEach((id) => ids.push(id)));
+    return Array.from(new Set(ids));
+  }
+  // A removed element (hx-swap="delete", or an HX-Reswap: delete answer).
+  function isDeletion(detail) {
+    const elt = detail.requestConfig?.elt || detail.elt;
+    const swap = detail.xhr?.getResponseHeader('HX-Reswap') || elt?.closest?.('[hx-swap]')?.getAttribute('hx-swap') || '';
+    return swap.trim().startsWith('delete');
+  }
+  // What stays put when the target goes: its earlier id'd siblings, then its
+  // id'd ancestors (a container's top does not move when a child is removed).
+  function deletionAnchorIds(target) {
+    const ids = [];
+    let count = 0;
+    for (let node = target.previousElementSibling; node && count < 2; node = node.previousElementSibling) {
+      if (node.id) { ids.push(node.id); count += 1; }
+    }
+    for (let node = target.parentElement; node && node !== document.body; node = node.parentElement) {
+      if (node.id) ids.push(node.id);
+    }
+    return ids;
+  }
+  function snapshot(detail) {
+    const target = detail.target;
+    if (!target?.querySelectorAll || target === document.body || detail.requestConfig?.boosted) return null;
+    const ids = anchorIds(detail);
+    const anchors = isDeletion(detail) ? deletionAnchorIds(target) : ids;
+    const tops = {};
+    // A hidden (display:none) element has no position, so it cannot be an anchor.
+    anchors.forEach((id) => {
+      const el = document.getElementById(id);
+      if (el && el.getClientRects().length) tops[id] = el.getBoundingClientRect().top;
+    });
+    const active = document.activeElement;
+    let focus = null;
+    if (active && active !== document.body && target.contains(active)) {
+      focus = {
+        element: active, id: active.id, key: active.dataset?.focusKey || '', name: active.getAttribute('name') || '',
+        value: active.getAttribute('value') || '', scopeId: active.parentElement?.closest('[id]')?.id || '',
+        start: active.selectionStart ?? null, end: active.selectionEnd ?? null,
+      };
+    }
+    return {
+      ids, anchors, tops, focus, targetId: target.id,
+      open: Array.from(target.querySelectorAll('details[id][open]'), (details) => details.id),
+    };
+  }
+  function findFocus(info) {
+    const { id, key, name, value, scopeId } = info;
+    if (id && document.getElementById(id)) return document.getElementById(id);
+    const scope = (scopeId && document.getElementById(scopeId)) || document;
+    if (key) { const hit = scope.querySelector(`[data-focus-key="${CSS.escape(key)}"]`); if (hit) return hit; }
+    if (name) {
+      const withValue = value ? scope.querySelector(`[name="${CSS.escape(name)}"][value="${CSS.escape(value)}"]`) : null;
+      return withValue || scope.querySelector(`[name="${CSS.escape(name)}"]`);
+    }
+    return null;
+  }
+  function restore(info, target) {
+    info.open.forEach((id) => { const details = document.getElementById(id); if (details) details.open = true; });
+    // Scroll: the first anchor that still exists goes back to where it was.
+    const anchorId = info.anchors.find((id) => info.tops[id] !== undefined && document.getElementById(id)?.getClientRects().length);
+    if (anchorId) {
+      const delta = document.getElementById(anchorId).getBoundingClientRect().top - info.tops[anchorId];
+      if (Math.abs(delta) > 1) window.scrollBy(0, delta);
+    }
+    // Focus.
+    const focus = info.focus;
+    if (!focus || focus.element.isConnected) return;
+    let next = findFocus(focus);
+    if (!next) {
+      for (const id of info.ids) {
+        const card = document.getElementById(id);
+        next = card && (card.matches(FOCUSABLE) ? card : card.querySelector(FOCUSABLE));
+        if (next) break;
+      }
+    }
+    if (!next) {
+      const region = (info.targetId && document.getElementById(info.targetId)) || (target?.isConnected ? target : null);
+      if (region) {
+        if (!region.matches(FOCUSABLE) && !region.hasAttribute('tabindex')) region.tabIndex = -1;
+        next = region;
+      }
+    }
+    if (!next) return;
+    next.focus({ preventScroll: true });
+    if (focus.start !== null && next.setSelectionRange && next === document.activeElement) {
+      try { next.setSelectionRange(focus.start, focus.end); } catch (err) { /* not a text field */ }
+    }
+  }
+  // htmx fires afterSwap on the elements it inserted, which bubbles to the
+  // document, but for hx-swap="delete" only on the removed (detached) target.
+  // Listening in both places covers every swap style; the first one wins.
+  function finishSwap(event) {
+    const xhr = event.detail?.xhr;
+    const saved = xhr && snapshots.get(xhr);
+    if (!saved) return;
+    snapshots.delete(xhr);
+    restore(saved.info, saved.target);
+  }
+  document.addEventListener('htmx:beforeSwap', (event) => {
+    const detail = event.detail;
+    if (!detail.shouldSwap || !detail.xhr) return;
+    const info = snapshot(detail);
+    if (!info) return;
+    snapshots.set(detail.xhr, { info, target: detail.target });
+    detail.target.addEventListener('htmx:afterSwap', finishSwap, { once: true });
+  });
+  document.addEventListener('htmx:afterSwap', finishSwap);
+  // An empty outerHTML response (a card removed) inserts nothing, so there is no
+  // afterSwap element to listen for; htmx still reports afterRequest on a connected ancestor.
+  document.addEventListener('htmx:afterRequest', finishSwap);
+  // `HX-Trigger: {"notify": "Saved"}` shows a confirmation; an object
+  // `{"notify": {"value": "Approved", "undo": "/path"}}` adds an Undo button
+  // and `"error": true` makes it an error.
+  document.addEventListener('notify', (event) => {
+    const detail = event.detail;
+    const message = typeof detail === 'string' ? detail : detail?.value;
+    if (!message) return;
+    if (detail?.undo || detail?.error) notify(String(message), { undo: detail.undo || '', error: !!detail.error });
+    else feedback(event.target, String(message));
+  });
+
+  // Reopening an installed app shows the page it last had, however old. A page hidden
+  // for RESUME_RELOAD_MS reloads on return, unless the browser is offline, the page did not load
+  // as a 200 (a reload would resubmit a POST or replay an error), an element carries
+  // `data-no-resume-reload`, or a form field differs from its loaded value.
+  const RESUME_RELOAD_MS = 10 * 60 * 1000;
+  let hiddenAt = null;
+  function noteHidden() {
+    if (hiddenAt === null) hiddenAt = Date.now();
+  }
+  function selectChanged(select) {
+    const options = Array.from(select.options);
+    if (select.multiple || select.size > 1) return options.some((o) => o.selected !== o.defaultSelected);
+    if (!options.length) return false;
+    const preset = options.findIndex((o) => o.defaultSelected);
+    return select.selectedIndex !== (preset === -1 ? 0 : preset);
+  }
+  function unsavedInput() {
+    for (const field of document.querySelectorAll('input, textarea, select')) {
+      if (field.tagName === 'SELECT') {
+        if (selectChanged(field)) return true;
+      } else if (field.type === 'checkbox' || field.type === 'radio') {
+        if (field.checked !== field.defaultChecked) return true;
+      } else if (field.type === 'file') {
+        if (field.files && field.files.length) return true;
+      } else if (!['hidden', 'submit', 'button', 'reset', 'image'].includes(field.type)) {
+        if (field.value !== field.defaultValue) return true;
+      }
+    }
+    return false;
+  }
+  function loadedOk() {
+    const entry = performance.getEntriesByType?.('navigation')?.[0];
+    return !entry || !entry.responseStatus || entry.responseStatus === 200;
+  }
+  function reloadIfStale() {
+    const away = hiddenAt === null ? 0 : Date.now() - hiddenAt;
+    hiddenAt = null;
+    if (away < RESUME_RELOAD_MS || navigator.onLine === false || !loadedOk()) return false;
+    if (document.querySelector('[data-no-resume-reload]') || unsavedInput()) return false;
+    location.reload();
+    return true;
+  }
+
+  // Pages that refresh a region when the tab becomes visible again listen for
+  // `app:visible from:body` in their hx-trigger.
+  function announceVisible() {
+    if (document.visibilityState !== 'visible') {
+      noteHidden();
+      return;
+    }
+    if (reloadIfStale()) return;
+    document.body.dispatchEvent(new CustomEvent('app:visible'));
+  }
+  document.addEventListener('visibilitychange', announceVisible);
+  window.addEventListener('pagehide', noteHidden);
+  window.addEventListener('pageshow', (event) => { if (event.persisted) announceVisible(); });
+})();
