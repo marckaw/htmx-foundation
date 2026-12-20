@@ -301,9 +301,20 @@
     menu.style.top = `${Math.max(Math.max(top, headerBottom) + inset, Math.min(below + size.height <= bottom - inset ? below : above, bottom - size.height - inset))}px`;
   }
   const openDropdowns = () => document.querySelectorAll(`${dropdown}[open]`);
+  // Hiding the on-screen keyboard resizes the visual viewport and then scrolls it, which reads as a user
+  // scroll. A scroll this soon after a viewport resize or after the menu opened re-places the menu, not closes it.
+  const KEYBOARD_SETTLE_MS = 300;
+  let viewportResizedAt = -Infinity;
+  const openedAt = new WeakMap();
+  const settlingScroll = (details) => {
+    const now = performance.now();
+    return now - viewportResizedAt < KEYBOARD_SETTLE_MS || now - (openedAt.get(details) ?? -Infinity) < KEYBOARD_SETTLE_MS;
+  };
+  const scrolledDropdown = (details) => (settlingScroll(details) ? placeDropdown(details) : closeDropdown(details));
   document.addEventListener('toggle', (event) => {
     const details = event.target;
     if (!details.matches?.(dropdown) || !details.open) return;
+    openedAt.set(details, performance.now());
     openDropdowns().forEach((other) => { if (other !== details) closeDropdown(other); });
     placeDropdown(details);
   }, true);
@@ -320,10 +331,13 @@
   window.addEventListener('resize', () => openDropdowns().forEach(placeDropdown));
   window.addEventListener('scroll', (event) => {
     if (event.target instanceof Element && event.target.closest('.dropdown-panel')) return;
-    openDropdowns().forEach((details) => closeDropdown(details));
+    openDropdowns().forEach(scrolledDropdown);
   }, true);
-  window.visualViewport?.addEventListener('resize', () => openDropdowns().forEach(placeDropdown));
-  window.visualViewport?.addEventListener('scroll', () => openDropdowns().forEach((details) => closeDropdown(details)));
+  window.visualViewport?.addEventListener('resize', () => {
+    viewportResizedAt = performance.now();
+    openDropdowns().forEach(placeDropdown);
+  });
+  window.visualViewport?.addEventListener('scroll', () => openDropdowns().forEach(scrolledDropdown));
 
   // HTMX request feedback.
   // Poll guard: a background refresh (`every Ns` or `app:visible`) never
