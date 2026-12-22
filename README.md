@@ -189,6 +189,7 @@ All are dependency-free and use delegated events, so HTMX-replaced fragments nee
   writes: serialized passes, retries at 5/10/20/30 s, pauses while hidden or logged out, a 10 s POST deadline
   (`outboxSync.postWithDeadline`). Your app keeps the storage and the acknowledgement rules. Create it at or after
   `DOMContentLoaded`: the script is deferred.
+- **`sw-pages.js`**: not a page script: your service worker loads it for its page path (PWA rules, 4).
 
 ## PWA rules
 
@@ -202,7 +203,24 @@ keep it honest.
 2. Declare a cache version the command can bump: `const CACHE_NAME = "app-shell-v7";` or `const VERSION = "v7";`.
 3. Handle the claim request, or recovery after a first load does nothing:
    `self.addEventListener("message", (e) => { if (e.data?.type === "pwa:claim") e.waitUntil(self.clients.claim()); });`
-4. Serve pages network-first, so the resume reload fetches fresh HTML.
+4. Serve pages network-first, so the resume reload fetches fresh HTML, and bound the wait: a network that silently
+   drops packets otherwise holds a cached page for minutes. `sw-pages.js` does both:
+
+   ```js
+   importScripts("/static/js/sw-pages.js?v=0.10.0");
+   const pages = self.foundationPages.create({cacheName: PAGES_CACHE, offlineUrl: OFFLINE_URL});
+   self.addEventListener("fetch", (event) => {
+     if (pages.handle(event)) return;
+     // your static assets
+   });
+   ```
+
+   Full page loads are served from the network if it answers within `boundMs` (3000), else from the cache; an uncached
+   page keeps waiting, and a network error serves the cached copy, else `offlineUrl` (precache it). Only ok,
+   non-redirected responses are stored. Other requests, htmx's included, are not touched. Options: `ignoreParams`
+   (query parameters that do not change what a page is about, for example `["saved"]`: when the exact URL is not cached,
+   the copy stored last among those differing only in them is used), `skip(url)` to leave a URL alone, and
+   `store(request, response)` to replace the plain `cache.put`, for example to cap the number of pages.
 5. After every upgrade of this package, run `htmx-foundation adopt`. A version change always needs a new cache version.
 
 ## The command line

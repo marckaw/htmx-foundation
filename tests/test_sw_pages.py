@@ -1,0 +1,241 @@
+"""sw-pages.js: the bounded, network-first page path of an app's service worker.
+
+Run with `uv run pytest -q -m browser` (after `playwright install chromium`). The
+server is real and threaded: a path can be held (a network that stays silent) and
+the server can be shut down (a refused connection).
+"""
+from __future__ import annotations
+
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Event, Thread, Timer
+from urllib.parse import urlsplit
+
+import pytest
+from playwright.sync_api import sync_playwright
+
+import htmx_foundation
+from htmx_foundation.testing.pwa_lifecycle import wait, wait_for_control
+
+pytestmark = pytest.mark.browser
+
+SCRIPT = htmx_foundation.STATIC_DIR / "js/sw-pages.js"
+
+PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>{title}</title></head>
+<body><h1>{title}</h1><script>navigator.serviceWorker.register('/sw.js')</script></body></html>"""
+
+WORKER = """
+importScripts('/static/js/sw-pages.js?v=test');
+const pages = self.foundationPages.create({cacheName: 'pages', offlineUrl: '/offline', %s});
+self.addEventListener('install', (event) => {
+  event.waitUntil(caches.open('static').then((cache) => cache.add('/offline')).then(() => self.skipWaiting()));
+});
+self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', (event) => { if (pages.handle(event)) return; });
+"""
+
+
+class Site:
+    def __init__(self):
+        self.options = ""          # extra create() options, as JavaScript object members
+        self.version = 1           # shown in every page title, to tell a fresh response from a cached one
+        self.status = 200
+        self.holds: dict[str, Event] = {}
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
+        self.thread = Thread(target=self.server.serve_forever, daemon=True)
+
+    @property
+    def base_url(self):
+        return f"http://127.0.0.1:{self.server.server_port}"
+
+    def hold(self, path):
+        self.holds[path] = Event()
+        return self.holds[path]
+
+    def stop(self):
+        for event in self.holds.values():
+            event.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+    def handler(self):
+        site = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def send(self, status, content_type, body, headers=None):
+                body = body.encode() if isinstance(body, str) else body
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                for name, value in (headers or {}).items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                path = urlsplit(self.path).path
+                if path == "/sw.js":
+                    return self.send(200, "text/javascript", WORKER % site.options)
+                if path == "/static/js/sw-pages.js":
+                    return self.send(200, "text/javascript", SCRIPT.read_bytes())
+                if path in site.holds:
+                    site.holds[path].wait(30)
+                if path == "/moved":
+                    return self.send(302, "text/plain", "", {"Location": "/login"})
+                if path == "/offline":
+                    return self.send(200, "text/html", "<!doctype html><title>Offline</title>")
+                if self.headers.get("HX-Request"):
+                    return self.send(200, "text/html", "<p>fragment</p>")
+                return self.send(site.status, "text/html", PAGE.format(title=f"{self.path} v{site.version}"))
+
+            def log_message(self, format, *args):
+                pass
+
+        return Handler
+
+
+@pytest.fixture
+def site():
+    fixture = Site()
+    fixture.thread.start()
+    yield fixture
+    fixture.stop()
+
+
+@pytest.fixture(scope="module")
+def browser():
+    with sync_playwright() as playwright:
+        instance = playwright.chromium.launch()
+        yield instance
+        instance.close()
+
+
+@pytest.fixture
+def page(browser):
+    context = browser.new_context()
+    yield context.new_page()
+    context.close()
+
+
+def start(page, site, options=""):
+    """Install the worker and leave the page controlled, with nothing in the page cache."""
+    site.options = options
+    page.goto(f"{site.base_url}/start")
+    wait_for_control(page)
+
+
+def visit(page, site, path):
+    started = time.monotonic()
+    page.goto(f"{site.base_url}{path}")
+    return page.title(), time.monotonic() - started
+
+
+def entry(page, path):
+    return page.evaluate("async (path) => (await (await caches.open('pages')).match(path))?.text() ?? null", path)
+
+
+def wait_for_entry(page, path, text):
+    wait(page, f"""async () => ((await (await (await caches.open('pages')).match('{path}'))?.text()) ?? '')
+                                  .includes('{text}')""")
+
+
+def test_a_response_within_the_limit_is_served_fresh(page, site):
+    start(page, site)
+    visit(page, site, "/a")
+    wait_for_entry(page, "/a", "/a v1")
+    site.version = 2
+    assert visit(page, site, "/a")[0] == "/a v2"
+    wait_for_entry(page, "/a", "/a v2")
+
+
+def test_a_silent_network_shows_the_cached_copy_at_3_seconds_and_the_late_response_refreshes_it(page, site):
+    start(page, site)
+    visit(page, site, "/a")
+    wait_for_entry(page, "/a", "/a v1")
+    site.version = 2
+    release = site.hold("/a")
+    title, seconds = visit(page, site, "/a")
+    assert title == "/a v1"
+    assert 2.9 <= seconds < 4.5, seconds
+    release.set()
+    wait_for_entry(page, "/a", "/a v2")
+
+
+def test_an_uncached_page_waits_past_the_limit(page, site):
+    start(page, site, "boundMs: 300")
+    release = site.hold("/slow")
+    Timer(1.5, release.set).start()
+    title, seconds = visit(page, site, "/slow")
+    assert title == "/slow v1"
+    assert seconds >= 1.4, seconds
+
+
+def test_a_refused_connection_serves_the_cached_copy_or_the_offline_page(page, site):
+    start(page, site)
+    visit(page, site, "/a")
+    wait_for_entry(page, "/a", "/a v1")
+    site.stop()
+    title, seconds = visit(page, site, "/a")
+    assert title == "/a v1"
+    assert seconds < 2.5, seconds
+    assert visit(page, site, "/never-seen")[0] == "Offline"
+
+
+def test_redirects_and_errors_are_not_cached(page, site):
+    start(page, site)
+    assert visit(page, site, "/moved")[0] == "/login v1"
+    wait_for_entry(page, "/login", "/login v1")
+    assert entry(page, "/moved") is None
+    visit(page, site, "/a")
+    wait_for_entry(page, "/a", "/a v1")
+    site.status, site.version = 500, 2
+    assert visit(page, site, "/a")[0] == "/a v2"
+    assert "/a v1" in entry(page, "/a")
+
+
+def test_an_htmx_request_goes_to_the_network_and_leaves_the_page_entry(page, site):
+    start(page, site)
+    visit(page, site, "/a")
+    wait_for_entry(page, "/a", "/a v1")
+    body = page.evaluate("async () => (await fetch('/a', {headers: {'HX-Request': 'true', Accept: 'text/html'}})).text()")
+    assert body == "<p>fragment</p>"
+    assert "/a v1" in entry(page, "/a")
+    page.evaluate("async () => (await fetch('/b', {headers: {Accept: 'text/html'}})).text()")
+    assert entry(page, "/b") is None
+
+
+def test_ignored_parameters_widen_a_missed_lookup_but_others_do_not(page, site):
+    start(page, site, "boundMs: 300, ignoreParams: ['saved', 'back']")
+    visit(page, site, "/a")
+    visit(page, site, "/a?before=1")
+    wait_for_entry(page, "/a?before=1", "before=1")
+    site.hold("/a")
+    assert visit(page, site, "/a?saved=1")[0] == "/a v1"
+    assert visit(page, site, "/a?before=1&back=x")[0] == "/a?before=1 v1"
+    site.stop()
+    assert visit(page, site, "/a?before=2")[0] == "Offline"
+
+
+def test_an_ignored_parameter_match_takes_the_copy_stored_last(page, site):
+    start(page, site, "ignoreParams: ['saved', 'back']")
+    visit(page, site, "/a")
+    wait_for_entry(page, "/a", "/a v1")
+    visit(page, site, "/a?back=1")
+    wait_for_entry(page, "/a?back=1", "/a?back=1 v1")
+    site.version = 2
+    visit(page, site, "/a")
+    wait_for_entry(page, "/a", "/a v2")
+    site.stop()
+    assert visit(page, site, "/a?saved=1")[0] == "/a v2"
+    assert visit(page, site, "/a?back=1")[0] == "/a?back=1 v1"  # the exact URL wins
+
+
+def test_skip_and_store_hooks(page, site):
+    start(page, site, """skip: (url) => url.pathname === '/skipped',
+      store: async (request, response) => (await caches.open('pages')).put('/stored-by-hook', response)""")
+    visit(page, site, "/skipped")
+    visit(page, site, "/a")
+    wait_for_entry(page, "/stored-by-hook", "/a v1")
+    assert entry(page, "/a") is None
+    assert entry(page, "/skipped") is None

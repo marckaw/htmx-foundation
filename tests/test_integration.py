@@ -79,7 +79,7 @@ def test_foundation_assets_lists_every_packaged_script_and_the_stylesheet(templa
     tags = templates.env.globals["foundation_assets"]()
     version = htmx_foundation.__version__
     for path in assets.static_paths():
-        assert f'"/static/{path}?v={version}"' in tags, path
+        assert (f'"/static/{path}?v={version}"' in tags) == (path not in assets.WORKER_SCRIPTS), path
     assert tags.index("foundation.css") < tags.index("pwa-register.js")
     assert '<script src="/static/js/ui.js?v=%s" defer>' % version in tags
     assert '<script src="/static/js/menu.js?v=%s">' % version in tags
@@ -91,7 +91,8 @@ def test_foundation_assets_lists_every_packaged_script_and_the_stylesheet(templa
 
 def test_the_scripts_list_covers_every_packaged_js_file():
     listed = {path for path, _deferred in assets.SCRIPTS}
-    assert listed == {path for path in assets.static_paths() if path.endswith(".js")}
+    assert listed | set(assets.WORKER_SCRIPTS) == {path for path in assets.static_paths() if path.endswith(".js")}
+    assert not listed & set(assets.WORKER_SCRIPTS)
 
 
 def test_shell_renders_values_blocks_and_the_signed_in_nav(templates):

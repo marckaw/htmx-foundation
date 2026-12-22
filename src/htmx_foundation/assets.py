@@ -19,6 +19,9 @@ SCRIPTS = (
     ("js/outbox-sync.js", True),
 )
 
+# Loaded by a service worker through importScripts, never by a page.
+WORKER_SCRIPTS = ("js/sw-pages.js",)
+
 
 def static_paths() -> list[str]:
     """Every packaged static file as a path under `static/`, sorted (for example `css/foundation.css`)."""

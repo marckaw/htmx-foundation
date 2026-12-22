@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.10.0 - 2026-12-22
+
+- New `js/sw-pages.js`, the page path of a service worker: full page loads are network-first with a 3 s limit, after which the cached copy is served; the late response still refreshes the cache. Redirected and failed responses are not cached, and htmx requests are left to the network. Load it with `importScripts` (README, "PWA rules").
+
 ## v0.9.2 - 2026-12-20
 
 - Dropdowns: a menu opened while the on-screen keyboard is up no longer closes at once. A `visualViewport` or window scroll within 300 ms of the menu opening, or of a `visualViewport` resize, re-places the menu instead of closing it; a later scroll still closes it.

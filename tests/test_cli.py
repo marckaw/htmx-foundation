@@ -9,7 +9,7 @@ from htmx_foundation import __version__, assets, cli
 GIT = ["git", "-c", "user.email=test@" + "example.invalid", "-c", "user.name=Test"]
 
 
-def old_worker(version="0.1", entries=("css/foundation.css", "js/menu.js", "js/pwa-register.js")):
+def old_worker(version="0.0.1", entries=("css/foundation.css", "js/menu.js", "js/pwa-register.js")):
     urls = "".join(f"  '/static/{path}?v={version}',\n" for path in entries)
     return f"const CACHE_NAME = 'demo-shell-v1';\nconst SHELL_ASSETS = [\n{urls}];\n"
 
@@ -24,8 +24,8 @@ class App:
         self.templates.mkdir(parents=True)
         self.worker.parent.mkdir(parents=True)
         self.worker.write_text(old_worker())
-        self.page.write_text('<link rel="stylesheet" href="/static/css/foundation.css?v=0.1">\n'
-                             '<script src="/static/js/menu.js?v=0.1"></script>\n')
+        self.page.write_text('<link rel="stylesheet" href="/static/css/foundation.css?v=0.0.1">\n'
+                             '<script src="/static/js/menu.js?v=0.0.1"></script>\n')
         self.git("init", "-q")
         self.commit("fixture")
 
@@ -58,7 +58,7 @@ def test_adopt_rewrites_urls_adds_precache_entries_and_bumps_once(app):
     for path in assets.static_paths():
         assert f"/static/{path}?v={__version__}" in worker, path
     assert f"/static/css/foundation.css?v={__version__}" in app.page.read_text()
-    assert "?v=0.1" not in worker + app.page.read_text()
+    assert "?v=0.0.1" not in worker + app.page.read_text()
     assert app.check() == []
 
 
@@ -74,7 +74,7 @@ def test_adopt_again_changes_nothing(app):
 def test_a_template_only_change_still_bumps_the_cache(app):
     app.adopt()
     app.commit("adopt")
-    app.page.write_text(app.page.read_text().replace(f"?v={__version__}", "?v=0.1"))
+    app.page.write_text(app.page.read_text().replace(f"?v={__version__}", "?v=0.0.1"))
     app.commit("stale page")
     assert app.adopt() == []
     assert "demo-shell-v3" in app.worker.read_text()
@@ -104,18 +104,27 @@ def test_an_untracked_target_directory_is_refused(tmp_path):
     app.templates.mkdir(parents=True)
     app.worker.parent.mkdir(parents=True)
     app.worker.write_text(old_worker())
-    (app.templates / "page.html").write_text('<script src="/static/js/menu.js?v=0.1"></script>')
+    (app.templates / "page.html").write_text('<script src="/static/js/menu.js?v=0.0.1"></script>')
     with pytest.raises(ValueError, match="cannot inspect git state"):
         app.adopt()
 
 
 def test_check_reports_stale_urls_and_a_missing_precache_entry(app):
     app.adopt()
-    app.page.write_text(app.page.read_text().replace(f"menu.js?v={__version__}", "menu.js?v=0.1"))
+    app.page.write_text(app.page.read_text().replace(f"menu.js?v={__version__}", "menu.js?v=0.0.1"))
     app.worker.write_text(app.worker.read_text().replace(f"  '/static/js/ui.js?v={__version__}',\n", ""))
     errors = app.check()
     assert any("expected v" + __version__ in error and "js/menu.js" in error for error in errors)
     assert any("no service-worker precache reference for js/ui.js" in error for error in errors)
+
+
+def test_the_importscripts_url_is_checked_and_rewritten(app):
+    app.worker.write_text('importScripts("/static/js/sw-pages.js?v=0.0.1");\n' + old_worker())
+    app.commit("import")
+    assert any("js/sw-pages.js at v0.0.1" in error for error in app.check())
+    assert app.adopt() == []
+    assert f'importScripts("/static/js/sw-pages.js?v={__version__}");' in app.worker.read_text()
+    assert app.check() == []
 
 
 def test_check_reports_a_missing_worker_and_a_missing_cache_declaration(app):
@@ -189,11 +198,11 @@ def test_increment_cache_version():
 
 
 def test_replace_asset_urls_only_touches_packaged_files():
-    text = ('<script src="/static/js/ui.js?v=0.1"></script>'
-            '<script src="/static/js/app.js?v=0.1"></script><img src="/static/js/ui.js">')
+    text = ('<script src="/static/js/ui.js?v=0.0.1"></script>'
+            '<script src="/static/js/app.js?v=0.0.1"></script><img src="/static/js/ui.js">')
     result = cli.replace_asset_urls(text, "9.9")
     assert "/static/js/ui.js?v=9.9" in result
-    assert "/static/js/app.js?v=0.1" in result
+    assert "/static/js/app.js?v=0.0.1" in result
     assert '<img src="/static/js/ui.js">' in result
 
 
@@ -220,14 +229,14 @@ def test_command_line_options_name_other_directories(tmp_path, capsys):
     (root / "views").mkdir(parents=True)
     (root / "web").mkdir()
     (root / "sw.js").write_text(old_worker())
-    (root / "views/p.html").write_text('<script src="/static/js/ui.js?v=0.1"></script>')
+    (root / "views/p.html").write_text('<script src="/static/js/ui.js?v=0.0.1"></script>')
     (root / "web").joinpath("x.txt").write_text("")
     for command in (["init", "-q"], ["add", "-A"], ["commit", "-qm", "x"]):
         subprocess.run([*GIT, "-C", str(root), *command], check=True, capture_output=True)
     argv = [str(root), "--worker", "sw.js", "--templates", "views", "--static", "web"]
     assert cli.main(["adopt", *argv]) == 0
     assert cli.main(["check", *argv]) == 0
-    assert "?v=0.1" not in (root / "views/p.html").read_text()
+    assert "?v=0.0.1" not in (root / "views/p.html").read_text()
 
 
 def test_version_flag(capsys):
