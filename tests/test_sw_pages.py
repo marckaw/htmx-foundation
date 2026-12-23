@@ -20,9 +20,10 @@ from htmx_foundation.testing.pwa_lifecycle import wait, wait_for_control
 pytestmark = pytest.mark.browser
 
 SCRIPT = htmx_foundation.STATIC_DIR / "js/sw-pages.js"
+REGISTER = htmx_foundation.STATIC_DIR / "js/pwa-register.js"
 
 PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>{title}</title></head>
-<body><h1>{title}</h1><script>navigator.serviceWorker.register('/sw.js')</script></body></html>"""
+<body><h1>{title}</h1><script src="/static/js/pwa-register.js"></script></body></html>"""
 
 WORKER = """
 importScripts('/static/js/sw-pages.js?v=test');
@@ -32,6 +33,7 @@ self.addEventListener('install', (event) => {
 });
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
 self.addEventListener('fetch', (event) => { if (pages.handle(event)) return; });
+self.addEventListener('message', (event) => { if (pages.warm(event)) return; });
 """
 
 
@@ -79,6 +81,9 @@ class Site:
                     return self.send(200, "text/javascript", WORKER % site.options)
                 if path == "/static/js/sw-pages.js":
                     return self.send(200, "text/javascript", SCRIPT.read_bytes())
+                if path == "/static/js/pwa-register.js":
+                    return self.send(200, "text/javascript", REGISTER.read_bytes())
+                version = site.version  # as when the request arrived: a held response is an old one
                 if path in site.holds:
                     site.holds[path].wait(30)
                 if path == "/moved":
@@ -87,7 +92,7 @@ class Site:
                     return self.send(200, "text/html", "<!doctype html><title>Offline</title>")
                 if self.headers.get("HX-Request"):
                     return self.send(200, "text/html", "<p>fragment</p>")
-                return self.send(site.status, "text/html", PAGE.format(title=f"{self.path} v{site.version}"))
+                return self.send(site.status, "text/html", PAGE.format(title=f"{self.path} v{version}"))
 
             def log_message(self, format, *args):
                 pass
@@ -239,3 +244,39 @@ def test_skip_and_store_hooks(page, site):
     wait_for_entry(page, "/stored-by-hook", "/a v1")
     assert entry(page, "/a") is None
     assert entry(page, "/skipped") is None
+
+
+def test_warmed_pages_open_without_a_network(page, site):
+    start(page, site)
+    assert page.evaluate("warmPages(['/a', '/b?x=1'])") is True
+    site.stop()
+    assert visit(page, site, "/a")[0] == "/a v1"
+    assert visit(page, site, "/b?x=1")[0] == "/b?x=1 v1"
+
+
+def test_warming_stores_no_redirect_or_error_and_says_so(page, site):
+    start(page, site)
+    assert page.evaluate("warmPages(['/a', '/moved'])") is False
+    assert "/a v1" in entry(page, "/a")
+    assert entry(page, "/moved") is None
+    site.status, site.version = 500, 2
+    assert page.evaluate("warmPages(['/a'])") is False
+    assert "/a v1" in entry(page, "/a")
+    site.stop()
+    assert page.evaluate("warmPages(['/a'])") is False
+
+
+def test_a_late_response_does_not_replace_a_copy_fetched_after_it(page, site):
+    start(page, site, "boundMs: 300")
+    release = site.hold("/a")
+    page.evaluate("() => { window.first = warmPages(['/a']); }")
+    time.sleep(0.5)  # the first request has reached the server, which answers with version 1 when released
+    del site.holds["/a"]
+    site.version = 2
+    visit_title, _ = visit(page, site, "/b")
+    assert visit_title == "/b v2"
+    assert page.evaluate("warmPages(['/a'])") is True
+    assert "/a v2" in entry(page, "/a")
+    release.set()
+    time.sleep(0.5)
+    assert "/a v2" in entry(page, "/a")

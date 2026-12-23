@@ -184,7 +184,7 @@ All are dependency-free and use delegated events, so HTMX-replaced fragments nee
   JavaScript the native datalist still works.
 - **`carousel.js`**: the counter, previous and next buttons, thumbnails and the lightbox dialog for `carousel` markup. A
   caption block rendered by `carousel_slide` sits in a `<template>`; listen for `carousel:info` on the dialog to adjust it.
-- **`pwa-register.js`**: registers `/sw.js` (your worker, served from the site root) and asks the active worker to claim an uncontrolled page (`pwa:claim`).
+- **`pwa-register.js`**: registers `/sw.js` (your worker, served from the site root) and asks the active worker to claim an uncontrolled page (`pwa:claim`). `warmPages(urls)` asks the worker to keep pages for offline use (PWA rules, 4).
 - **`outbox-sync.js`**: `outboxSync.create({name, flush, pending, onLoginExpired})` schedules replays of queued offline
   writes: serialized passes, retries at 5/10/20/30 s, pauses while hidden or logged out, a 10 s POST deadline
   (`outboxSync.postWithDeadline`). Your app keeps the storage and the acknowledgement rules. Create it at or after
@@ -207,11 +207,15 @@ keep it honest.
    drops packets otherwise holds a cached page for minutes. `sw-pages.js` does both:
 
    ```js
-   importScripts("/static/js/sw-pages.js?v=0.10.0");
+   importScripts("/static/js/sw-pages.js?v=0.11.0");
    const pages = self.foundationPages.create({cacheName: PAGES_CACHE, offlineUrl: OFFLINE_URL});
    self.addEventListener("fetch", (event) => {
      if (pages.handle(event)) return;
      // your static assets
+   });
+   self.addEventListener("message", (event) => {
+     if (pages.warm(event)) return;
+     // the claim request (3)
    });
    ```
 
@@ -221,6 +225,12 @@ keep it honest.
    (query parameters that do not change what a page is about, for example `["saved"]`: when the exact URL is not cached,
    the copy stored last among those differing only in them is used), `skip(url)` to leave a URL alone, and
    `store(request, response)` to replace the plain `cache.put`, for example to cap the number of pages.
+
+   `warmPages(["/list"])` in a page script (from `pwa-register.js`) keeps pages that have not been visited, or refreshes
+   their copies after a change htmx made in place, which never reloads the page. It resolves true when every page was
+   stored, false when one was not, and never if the active worker does not call `pages.warm`.
+   Put the worker's cache version in the page cache's name and delete the old one on activation: a page kept from before
+   an update names script URLs the new worker no longer holds, so offline it opens without them.
 5. After every upgrade of this package, run `htmx-foundation adopt`. A version change always needs a new cache version.
 
 ## The command line

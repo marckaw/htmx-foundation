@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.11.0 - 2026-12-22
+
+- Pages can be kept for offline use without a visit: a page calls `warmPages(urls)` (`pwa-register.js`) and the worker, with `pages.warm(event)` in its `message` listener (`sw-pages.js`), fetches and stores them under the same rules as a visited page. It resolves true when all were stored.
+- `sw-pages.js`: a response that arrives late no longer replaces a copy fetched after it.
+
 ## v0.10.0 - 2026-12-22
 
 - New `js/sw-pages.js`, the page path of a service worker: full page loads are network-first with a 3 s limit, after which the cached copy is served; the late response still refreshes the cache. Redirected and failed responses are not cached, and htmx requests are left to the network. Load it with `importScripts` (README, "PWA rules").

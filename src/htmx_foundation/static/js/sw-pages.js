@@ -1,15 +1,37 @@
 "use strict";
 
 // The page path of an app's service worker. Load it with importScripts("/static/js/sw-pages.js?v=<version>"), then call
-// handle(event) first in the fetch listener; it returns false for everything that is not its business.
+// handle(event) first in the fetch listener and warm(event) in the message listener; each returns false for everything
+// that is not its business.
 //
 // Full page loads are network-first with a time limit: a response within boundMs is served; at the limit the cached
 // copy is served if there is one, else the worker keeps waiting. A network error serves the cached copy, else the
 // offline page. The fetch always finishes in the background and refreshes the cache, which holds only ok,
-// non-redirected responses. Other requests, htmx's included, are left to the network.
+// non-redirected responses. Other requests, htmx's included, are left to the network. warm() stores pages the same way
+// without a visit, when a page asks with warmPages(urls) (pwa-register.js).
 self.foundationPages = {
   create({cacheName, offlineUrl, boundMs = 3000, ignoreParams = [], skip = () => false, store = null}) {
     const put = store || (async (request, response) => (await caches.open(cacheName)).put(request, response));
+
+    // Resolves true when the response is one to keep and is stored. Fetches are numbered as they begin: a late response
+    // never replaces a copy fetched after it.
+    let begun = 0;
+    const stored = new Map();
+    function keep(request, network) {
+      const number = ++begun;
+      // This reaction is registered before respond() reads the response, so the clone is taken from an unused body.
+      return network.then(async (fresh) => {
+        if (!fresh.ok || fresh.redirected) return false;
+        if (number > (stored.get(request.url) ?? 0)) {
+          stored.set(request.url, number);
+          await put(request, fresh.clone());
+        }
+        return true;
+      }, () => false).catch((error) => {
+        console.warn("Page cache update failed", error);
+        return false;
+      });
+    }
 
     const strip = (href) => {
       const url = new URL(href);
@@ -24,7 +46,7 @@ self.foundationPages = {
       const exact = await cache.match(request);
       if (exact || !ignoreParams.length) return exact;
       const wanted = strip(request.url);
-      const key = (await cache.keys()).filter((stored) => strip(stored.url) === wanted).at(-1);
+      const key = (await cache.keys()).filter((entry) => strip(entry.url) === wanted).at(-1);
       return key && cache.match(key);
     }
 
@@ -51,11 +73,17 @@ self.foundationPages = {
         const url = new URL(request.url);
         if (url.origin !== self.location.origin || skip(url)) return false;
         const network = fetch(request);
-        // This reaction is registered before respond() reads the response, so the clone is taken from an unused body.
-        event.waitUntil(network.then((fresh) => {
-          if (fresh.ok && !fresh.redirected) return put(request, fresh.clone());
-        }, () => {}).catch((error) => console.warn("Page cache update failed", error)));
+        event.waitUntil(keep(request, network));
         event.respondWith(respond(request, network));
+        return true;
+      },
+
+      warm(event) {
+        if (event.data?.type !== "pages:warm") return false;
+        event.waitUntil(Promise.all(event.data.urls.map((url) => {
+          const request = new Request(url);
+          return keep(request, fetch(request));
+        })).then((kept) => event.ports[0]?.postMessage(kept.every(Boolean))));
         return true;
       },
     };

@@ -132,8 +132,7 @@ def test_chevron_rotates_when_open(browser):
         for ident in ['bare', 'boxed', 'flat', 'section', 'settings']:
             closed = page.evaluate(read, ident)
             page.evaluate(f"document.getElementById('{ident}').open = true")
-            page.wait_for_timeout(300)
-            assert page.evaluate(read, ident) != closed, ident
+            page.wait_for_function(f"(closed) => ({read})('{ident}') !== closed", arg=closed)
     finally:
         page.close()
 
