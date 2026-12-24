@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 from starlette.templating import Jinja2Templates
 
 import htmx_foundation
-from htmx_foundation import assets, configure_templates, static_files
+from htmx_foundation import assets, configure_templates, manifest_response, static_files
 
 
 @pytest.fixture
@@ -44,6 +44,31 @@ def test_the_apps_own_file_wins(client, static_dir):
 
 def test_unknown_file_is_a_404(client):
     assert client.get("/static/js/nope.js").status_code == 404
+
+
+@pytest.mark.parametrize("name", ["manifest.json", "app.webmanifest"])
+def test_a_manifest_is_revalidated_on_every_use(client, static_dir, name):
+    (static_dir / name).write_text("{}")
+    first = client.get(f"/static/{name}")
+    assert first.headers["cache-control"] == "no-cache"
+    again = client.get(f"/static/{name}", headers={"If-None-Match": first.headers["etag"]})
+    assert again.status_code == 304 and again.headers["cache-control"] == "no-cache"
+    assert "cache-control" not in client.get("/static/js/ui.js").headers
+
+
+def test_a_symlinked_manifest_is_known_by_its_requested_name(client, static_dir):
+    (static_dir / "manifest.prod.json").write_text("{}")
+    (static_dir / "manifest.json").symlink_to("manifest.prod.json")
+    assert client.get("/static/manifest.json").headers["cache-control"] == "no-cache"
+
+
+def test_manifest_response_for_an_apps_own_route(static_dir):
+    (static_dir / "manifest.json").write_text("{}")
+    app = FastAPI()
+    app.get("/manifest.json")(lambda: manifest_response(static_dir / "manifest.json"))
+    response = TestClient(app).get("/manifest.json")
+    assert response.headers["content-type"] == "application/manifest+json"
+    assert response.headers["cache-control"] == "no-cache"
 
 
 @pytest.fixture

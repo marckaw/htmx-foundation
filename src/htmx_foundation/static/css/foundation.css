@@ -419,7 +419,8 @@ button.selected, .button.selected, button[aria-pressed="true"]:not(.danger) {
    region keeps the id the shell has always used. */
 #request-feedback {
   position: fixed; z-index: 50; left: 50%; transform: translateX(-50%);
-  bottom: calc(var(--space-4) + var(--toast-offset, 0px) + env(safe-area-inset-bottom));
+  /* The keyboard (--keyboard-inset, set by ui.js) covers whatever --toast-offset clears, so take the larger. */
+  bottom: calc(var(--space-4) + max(var(--toast-offset, 0px) + env(safe-area-inset-bottom), var(--keyboard-inset, 0px)));
   width: min(28rem, calc(100vw - var(--space-3) * 2));
   display: flex; flex-direction: column; gap: var(--space-2);
   margin: 0; padding: 0; border: 0; background: none; color: inherit;

@@ -9,6 +9,12 @@
 // offline page. The fetch always finishes in the background and refreshes the cache, which holds only ok,
 // non-redirected responses. Other requests, htmx's included, are left to the network. warm() stores pages the same way
 // without a visit, when a page asks with warmPages(urls) (pwa-register.js).
+// The manifest is left to the network in every worker that loads this file: a copy from the worker's cache installs old
+// icons. Added at load, so it runs before the app's own fetch listener and keeps that one from answering.
+self.addEventListener("fetch", (event) => {
+  if (event.request.destination === "manifest") event.stopImmediatePropagation();
+});
+
 self.foundationPages = {
   create({cacheName, offlineUrl, boundMs = 3000, ignoreParams = [], skip = () => false, store = null}) {
     const put = store || (async (request, response) => (await caches.open(cacheName)).put(request, response));

@@ -25,6 +25,14 @@
     region.setAttribute('aria-live', 'polite');
     return region;
   }
+  // Chrome on Android leaves the layout viewport's height unchanged under the on-screen keyboard, which
+  // then covers anything fixed at the foot: lift the toast region by the covered height.
+  function liftToasts() {
+    const region = document.getElementById('request-feedback');
+    const viewport = window.visualViewport;
+    if (!region || !viewport) return;
+    region.style.setProperty('--keyboard-inset', `${Math.max(0, innerHeight - viewport.height - viewport.offsetTop)}px`);
+  }
   function removeToast(toast) {
     clearTimeout(toast._timer);
     const region = toast.parentElement;
@@ -79,6 +87,7 @@
     toast._sticky = sticky;
     region.hidden = false;
     region.append(toast);
+    liftToasts();
     if (!error) toast._timer = setTimeout(() => removeToast(toast), undo ? 8000 : 4000);
     return toast;
   }
@@ -336,8 +345,12 @@
   window.visualViewport?.addEventListener('resize', () => {
     viewportResizedAt = performance.now();
     openDropdowns().forEach(placeDropdown);
+    liftToasts();
   });
-  window.visualViewport?.addEventListener('scroll', () => openDropdowns().forEach(scrolledDropdown));
+  window.visualViewport?.addEventListener('scroll', () => {
+    openDropdowns().forEach(scrolledDropdown);
+    liftToasts();
+  });
 
   // HTMX request feedback.
   // Poll guard: a background refresh (`every Ns` or `app:visible`) never

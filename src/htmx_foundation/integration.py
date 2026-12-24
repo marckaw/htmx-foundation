@@ -1,11 +1,13 @@
 """Wiring for a FastAPI (Starlette) app: the static mount and the Jinja environment."""
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Mapping
 from os import PathLike
 
 from jinja2 import ChoiceLoader, FileSystemLoader
 from markupsafe import Markup, escape
+from starlette.responses import FileResponse, Response
 from starlette.staticfiles import StaticFiles
 from starlette.templating import Jinja2Templates
 
@@ -22,6 +24,24 @@ DEFAULT_SHELL = {
 }
 
 
+# A browser must ask before reusing a manifest: a copy kept without asking installs old icons.
+_MANIFEST_HEADERS = {"Cache-Control": "no-cache"}
+
+
+class _StaticFiles(StaticFiles):
+    def file_response(self, full_path, stat_result, scope, status_code: int = 200) -> Response:
+        response = super().file_response(full_path, stat_result, scope, status_code)  # the file, or a 304
+        name = os.path.basename(scope["path"])  # the requested name: `full_path` has symlinks resolved
+        if name == "manifest.json" or name.endswith(".webmanifest"):
+            response.headers.update(_MANIFEST_HEADERS)
+        return response
+
+
+def manifest_response(path: str | PathLike[str]) -> FileResponse:
+    """The web app manifest, for an app that serves it from a route of its own (`/manifest.json`)."""
+    return FileResponse(path, media_type="application/manifest+json", headers=_MANIFEST_HEADERS)
+
+
 def session_signed_in(request) -> bool:
     """The default sign-in test: the session's `authenticated` key. Signed out when the app has no session."""
     scope = getattr(request, "scope", None)
@@ -34,9 +54,10 @@ def static_files(directory: str | PathLike[str]) -> StaticFiles:
     """A `StaticFiles` app for the app's own directory that falls back to the packaged files.
 
     The app's directory is searched first, so a file of the same name in it shadows the packaged one (`htmx-foundation
-    check` reports that). Asset URLs stay `/static/css/foundation.css` and `/static/js/ui.js`.
+    check` reports that). Asset URLs stay `/static/css/foundation.css` and `/static/js/ui.js`. A manifest
+    (`manifest.json`, `*.webmanifest`) is sent with `Cache-Control: no-cache`.
     """
-    return StaticFiles(directory=directory, packages=[("htmx_foundation", "static")])
+    return _StaticFiles(directory=directory, packages=[("htmx_foundation", "static")])
 
 
 def configure_templates(templates: Jinja2Templates, shell: Mapping[str, str] | None = None, *,

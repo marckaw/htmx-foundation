@@ -55,9 +55,8 @@
    option on focus, so the field doubles as a dropdown. #}
 {% macro combobox_input(name, value='', options=[], id='', attrs={}, browse=false) -%}
 {%- set field_id = id or name -%}
-{%- if browse %}<div class="combobox combobox--browse">{% endif -%}
-<input type="text" id="{{ field_id }}" name="{{ name }}" value="{{ value }}" data-combobox{% if browse %} data-combobox-browse{% endif %} list="{{ field_id }}-options" autocomplete="off"{{ attrs|xmlattr }}>
-{%- if browse %}<button type="button" class="icon-button combobox-toggle" aria-label="Show all options" title="Show all options" tabindex="-1">&#9662;</button></div>{% endif %}
+<div class="combobox{% if browse %} combobox--browse{% endif %}"><input type="text" id="{{ field_id }}" name="{{ name }}" value="{{ value }}" data-combobox{% if browse %} data-combobox-browse{% endif %} list="{{ field_id }}-options" autocomplete="off"{{ attrs|xmlattr }}>
+{%- if browse %}<button type="button" class="icon-button combobox-toggle" aria-label="Show all options" title="Show all options" tabindex="-1">&#9662;</button>{% endif %}</div>
 <datalist id="{{ field_id }}-options">
   {%- for option in options %}
   {%- if option is string %}<option value="{{ option }}">

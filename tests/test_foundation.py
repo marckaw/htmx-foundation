@@ -258,6 +258,35 @@ def test_combobox_touch_scrolls_the_list_and_a_tap_chooses(browser):
         page.close()
 
 
+@pytest.mark.parametrize('move_before', [True, False], ids=['moveBefore', 'refocus'])
+def test_combobox_first_focus_keeps_the_field_focused(browser, move_before):
+    # enhance() runs on the first focus; moving a focused input into a new wrapper blurs it.
+    body = (env.from_string('{% from "ui/components.html" import combobox_input %}'
+                            '{{ combobox_input("payee", "", ["Bakery", "Bank"], id="macro") }}').render()
+            + '<input id="hand" data-combobox list="names"><input id="filled" data-combobox value="old text">'
+              '<datalist id="names"><option value="Bakery"><option value="Bank"></datalist>')
+    page = page_for(browser, body, touch=True)
+    try:
+        if not move_before:  # Safari has no moveBefore
+            page.evaluate('delete Element.prototype.moveBefore')
+        page.evaluate("window.blurred = []; document.addEventListener('focusout', e => blurred.push(e.target.id))")
+        for field in ('#macro', '#hand'):
+            page.locator(field).tap()
+            expect(page.locator(field)).to_be_focused()
+            page.keyboard.type('ban')  # not fill(), which sets the value whether or not focus stayed
+            expect(page.locator(field)).to_have_value('ban')
+            expect(page.locator(f'{field} ~ .combobox-list [role=option]')).to_have_count(1)
+            page.keyboard.press('Escape')  # the open list would cover the next field
+        page.keyboard.press('Tab')  # Tab selects the whole value; typing must still replace it
+        page.keyboard.type('new')
+        expect(page.locator('#filled')).to_have_value('new')
+        assert page.locator('.combobox-list').count() == 3
+        if move_before:
+            assert page.evaluate('blurred') == ['macro', 'hand']  # only the real departures
+    finally:
+        page.close()
+
+
 def test_combobox_loads_json_suggestions(browser):
     body = '<input id="q" data-combobox data-suggest-url="/suggest">'
     routes = {'/suggest': {'content_type': 'application/json',
@@ -302,6 +331,32 @@ def test_error_partial_swaps_only_when_the_server_opts_in(browser):
         page.click('#go')
         expect(page.locator('#request-feedback')).to_contain_text('Could not complete')
         expect(page.locator('#out')).to_have_text('original')
+    finally:
+        page.close()
+
+
+def test_toast_is_lifted_above_the_on_screen_keyboard(browser):
+    page = page_for(browser, '<h1>Title</h1>')
+    try:
+        def gap():  # from the toast region's foot to the foot of the 700px viewport
+            return 700 - page.locator('#request-feedback').bounding_box()['y'] - page.locator('#request-feedback').bounding_box()['height']
+
+        def keyboard(height):  # headless has no keyboard: shrink the visual viewport as one would
+            page.evaluate('''h => {
+                Object.defineProperty(visualViewport, 'height', { get: () => innerHeight - h, configurable: true });
+                visualViewport.dispatchEvent(new Event('resize'));
+            }''', height)
+
+        page.evaluate("ui.notify('Could not save', {error: true})")
+        resting = gap()
+        keyboard(300)
+        assert gap() == resting + 300
+        keyboard(0)
+        assert gap() == resting
+        keyboard(300)  # a toast raised while the keyboard is already up, over an app's own offset
+        page.evaluate("document.body.style.setProperty('--toast-offset', '48px')")
+        page.evaluate("ui.dismiss(document.querySelector('.toast')); ui.notify('Again', {error: true})")
+        assert gap() == resting + 300  # the keyboard covers what the offset clears: not 348
     finally:
         page.close()
 

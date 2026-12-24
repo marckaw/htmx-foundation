@@ -6,6 +6,7 @@ the server can be shut down (a refused connection).
 """
 from __future__ import annotations
 
+import json
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread, Timer
@@ -22,7 +23,7 @@ pytestmark = pytest.mark.browser
 SCRIPT = htmx_foundation.STATIC_DIR / "js/sw-pages.js"
 REGISTER = htmx_foundation.STATIC_DIR / "js/pwa-register.js"
 
-PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>{title}</title></head>
+PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>{title}</title>{head}</head>
 <body><h1>{title}</h1><script src="/static/js/pwa-register.js"></script></body></html>"""
 
 WORKER = """
@@ -32,7 +33,12 @@ self.addEventListener('install', (event) => {
   event.waitUntil(caches.open('static').then((cache) => cache.add('/offline')).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
-self.addEventListener('fetch', (event) => { if (pages.handle(event)) return; });
+self.addEventListener('fetch', (event) => {
+  if (pages.handle(event)) return;
+  if (new URL(event.request.url).pathname.startsWith('/static/')) {  // cache-first, as an app's static path is
+    event.respondWith(caches.match(event.request).then((cached) => cached || fetch(event.request)));
+  }
+});
 self.addEventListener('message', (event) => { if (pages.warm(event)) return; });
 """
 
@@ -42,6 +48,7 @@ class Site:
         self.options = ""          # extra create() options, as JavaScript object members
         self.version = 1           # shown in every page title, to tell a fresh response from a cached one
         self.status = 200
+        self.manifest_link = ""
         self.holds: dict[str, Event] = {}
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
         self.thread = Thread(target=self.server.serve_forever, daemon=True)
@@ -84,6 +91,8 @@ class Site:
                 if path == "/static/js/pwa-register.js":
                     return self.send(200, "text/javascript", REGISTER.read_bytes())
                 version = site.version  # as when the request arrived: a held response is an old one
+                if path == "/static/manifest.json":
+                    return self.send(200, "application/manifest+json", f'{{"name": "v{version}"}}')
                 if path in site.holds:
                     site.holds[path].wait(30)
                 if path == "/moved":
@@ -92,7 +101,7 @@ class Site:
                     return self.send(200, "text/html", "<!doctype html><title>Offline</title>")
                 if self.headers.get("HX-Request"):
                     return self.send(200, "text/html", "<p>fragment</p>")
-                return self.send(site.status, "text/html", PAGE.format(title=f"{self.path} v{version}"))
+                return self.send(site.status, "text/html", PAGE.format(title=f"{self.path} v{version}", head=site.manifest_link))
 
             def log_message(self, format, *args):
                 pass
@@ -280,3 +289,13 @@ def test_a_late_response_does_not_replace_a_copy_fetched_after_it(page, site):
     release.set()
     time.sleep(0.5)
     assert "/a v2" in entry(page, "/a")
+
+
+def test_the_manifest_comes_from_the_network_past_a_cache_first_worker(page, site):
+    site.manifest_link = '<link rel="manifest" href="/static/manifest.json">'
+    start(page, site)
+    page.evaluate("async () => (await caches.open('static')).add('/static/manifest.json')")
+    site.version = 2
+    visit(page, site, "/a")
+    manifest = page.context.new_cdp_session(page).send("Page.getAppManifest")
+    assert json.loads(manifest["data"]) == {"name": "v2"}

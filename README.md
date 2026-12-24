@@ -40,7 +40,8 @@ templates = configure_templates(
 
 `static_files(directory)` returns a Starlette `StaticFiles` that serves `directory` first and falls back to the package.
 The URLs stay plain: `/static/css/foundation.css`, `/static/js/ui.js`. A file of yours with the same name hides the
-packaged one (see "Check in CI").
+packaged one (see "Check in CI"). A manifest is sent with `Cache-Control: no-cache`; if a route of your own serves it,
+return `manifest_response(path)` for the same header.
 
 `configure_templates(templates, shell, *, signed_in=session_signed_in)` puts your templates first and the package's
 behind them, and adds these globals:
@@ -156,7 +157,7 @@ All are dependency-free and use delegated events, so HTMX-replaced fragments nee
   - Disclosures and dropdowns: Escape closes the nearest open one; a swap keeps any `<details id>` that was open.
   - Toasts: `window.ui.notify(message, {error, undo})`, or a response header `HX-Trigger: {"notify": "Saved"}` (or
     `{"notify": {"value": "Approved", "undo": "/path"}}`; Undo POSTs the path through htmx). Confirmations fade after
-    4s; errors stay until dismissed or a later request succeeds.
+    4s; errors stay until dismissed or a later request succeeds. While the on-screen keyboard is up, the toast sits above it.
   - Request feedback: pending state on the triggering control; 4xx responses are not swapped unless the server sets
     `X-UI-Partial: 1` (use it for rendered error partials). A `[data-feedback-scope]` or `[data-request-feedback]`
     region keeps its message inline.
@@ -181,7 +182,8 @@ All are dependency-free and use delegated events, so HTMX-replaced fragments nee
 - **`combobox.js`**: `input[data-combobox]` with a `<datalist>` (options may carry `label` and `data-meta`) or
   `data-suggest-url` returning JSON `[{value, label?, meta?}]`. Keyboard support, `data-combobox-browse` for a typeable
   dropdown, `data-combobox-multiple=","` for a separated list. It fires `input`, `change` and `combobox:select`; without
-  JavaScript the native datalist still works.
+  JavaScript the native datalist still works. `combobox_input` renders the input inside its `.combobox` wrapper; a
+  hand-written input is wrapped on first focus.
 - **`carousel.js`**: the counter, previous and next buttons, thumbnails and the lightbox dialog for `carousel` markup. A
   caption block rendered by `carousel_slide` sits in a `<template>`; listen for `carousel:info` on the dialog to adjust it.
 - **`pwa-register.js`**: registers `/sw.js` (your worker, served from the site root) and asks the active worker to claim an uncontrolled page (`pwa:claim`). `warmPages(urls)` asks the worker to keep pages for offline use (PWA rules, 4).
@@ -225,6 +227,9 @@ keep it honest.
    (query parameters that do not change what a page is about, for example `["saved"]`: when the exact URL is not cached,
    the copy stored last among those differing only in them is used), `skip(url)` to leave a URL alone, and
    `store(request, response)` to replace the plain `cache.put`, for example to cap the number of pages.
+
+   Loading `sw-pages.js` also leaves the manifest to the network: its own `fetch` listener stops the event before yours
+   sees it. Call `importScripts` before adding your listeners.
 
    `warmPages(["/list"])` in a page script (from `pwa-register.js`) keeps pages that have not been visited, or refreshes
    their copies after a change htmx made in place, which never reloads the page. It resolves true when every page was

@@ -18,14 +18,35 @@
   let counter = 0;
   const browses = (input) => input.hasAttribute('data-combobox-browse') && !input.dataset.suggestUrl;
 
+  // Wraps a hand-written input, usually on its first focus. Removing a focused
+  // element blurs it (the first tap would be lost), so move it with moveBefore,
+  // or, where that is missing (Safari), put the focus and selection back.
+  function wrap(input) {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'combobox';
+    input.before(wrapper);
+    if (wrapper.moveBefore) {
+      wrapper.moveBefore(input, null);
+      return () => {};
+    }
+    const focused = document.activeElement === input;
+    const { selectionStart, selectionEnd, selectionDirection } = input;
+    wrapper.append(input);
+    return () => {
+      if (!focused) return;
+      input.focus({ preventScroll: true });
+      // Null on the input types that have no selection (email, number).
+      if (selectionStart !== null) input.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+    };
+  }
+
   function enhance(input) {
     if (state.has(input)) return state.get(input);
     let wrapper = input.closest('.combobox');
+    let refocus = () => {};
     if (!wrapper) {
-      wrapper = document.createElement('div');
-      wrapper.className = 'combobox';
-      input.before(wrapper);
-      wrapper.append(input);
+      refocus = wrap(input);
+      wrapper = input.parentElement;
     }
     const id = `combobox-${++counter}`;
     const list = document.createElement('ul');
@@ -43,6 +64,7 @@
     input.autocomplete = 'off';
     const entry = { list, datalistId, items: [], active: -1, timer: 0, token: 0 };
     state.set(input, entry);
+    refocus();  // after state.set: its focusin comes back through here
     return entry;
   }
 

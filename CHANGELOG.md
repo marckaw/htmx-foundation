@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.11.1 - 2026-12-24
+
+- Comboboxes keep focus on the first tap, the web app manifest is no longer read stale, and a toast sits above the on-screen keyboard.
+
 ## v0.11.0 - 2026-12-22
 
 - Pages can be kept for offline use without a visit: a page calls `warmPages(urls)` (`pwa-register.js`) and the worker, with `pages.warm(event)` in its `message` listener (`sw-pages.js`), fetches and stores them under the same rules as a visited page. It resolves true when all were stored.

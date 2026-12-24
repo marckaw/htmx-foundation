@@ -1,8 +1,8 @@
 """CSS, JavaScript and Jinja components for server-rendered FastAPI and HTMX apps, ready for use as a PWA."""
 from .assets import SCRIPTS, STATIC_DIR, TEMPLATE_DIR, asset_url, static_paths
-from .integration import DEFAULT_SHELL, configure_templates, session_signed_in, static_files
+from .integration import DEFAULT_SHELL, configure_templates, manifest_response, session_signed_in, static_files
 
-__version__ = "0.11.0"
+__version__ = "0.11.1"
 
 __all__ = [
     "DEFAULT_SHELL",
@@ -14,5 +14,6 @@ __all__ = [
     "configure_templates",
     "session_signed_in",
     "static_files",
+    "manifest_response",
     "static_paths",
 ]
