@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.12.0 - 2026-12-24
+
+- New `js/write-queue.js`: a shared offline write queue (README, "Offline write queue"). Writes are stored on the device first, sent when the server is reachable, parked with Retry and Discard when refused, and counted in the shell's new `#queue-status` line.
+- `outbox-sync.js`: `request({hidden: true})` runs one pass on a page that is being hidden.
+- `pwa-register.js`: `keepPages(urls)` keeps pages fresh in the worker's page cache.
+- `ui.js`: a toast with action buttons stays 8 s, and a GET sent with the event `app:refetch` fails without an error message.
+
 ## v0.11.1 - 2026-12-24
 
 - Comboboxes keep focus on the first tap, the web app manifest is no longer read stale, and a toast sits above the on-screen keyboard.

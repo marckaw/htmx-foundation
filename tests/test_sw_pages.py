@@ -299,3 +299,16 @@ def test_the_manifest_comes_from_the_network_past_a_cache_first_worker(page, sit
     visit(page, site, "/a")
     manifest = page.context.new_cdp_session(page).send("Page.getAppManifest")
     assert json.loads(manifest["data"]) == {"name": "v2"}
+
+
+def test_keep_pages_warms_once_an_hour_and_again_for_a_new_worker(page, site):
+    start(page, site)
+    page.evaluate("() => window.keepPages(['/kept'])")
+    wait_for_entry(page, "/kept", "/kept v1")
+    site.version = 2
+    page.reload()
+    page.evaluate("() => window.keepPages(['/kept'])")
+    page.wait_for_timeout(500)
+    assert "v1" in entry(page, "/kept")
+    page.evaluate("() => navigator.serviceWorker.dispatchEvent(new Event('controllerchange'))")
+    wait_for_entry(page, "/kept", "/kept v2")

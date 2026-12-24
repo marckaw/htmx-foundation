@@ -26,7 +26,10 @@
 //   // after each committed queue write:
 //   sync.request();
 //
-// flush runs only while the page is visible, online and not login-paused. It
+// flush runs only while the page is visible, online and not login-paused. The
+// exception is request({hidden: true}), for a write made as the page is being
+// hidden: one pass runs regardless of visibility, with pass.hidden true (send
+// with keepalive), and no timer is started while the page stays hidden. It
 // returns "login" when the session has expired; any other value means the pass
 // is over (entries left behind are retried on the schedule). A throw from flush
 // or pending is logged and ends scheduling until the next trigger.
@@ -63,9 +66,14 @@
     let loginPaused = false;
     let loginNoticeShown = false;
     let lastPending = null;
+    let hiddenAsked = false; // a request({hidden: true}) no pass has taken yet
+    let forced = false; // the running pass is one
 
-    const blocked = () => document.hidden || loginPaused;
-    const pass = { canContinue: () => !document.hidden && !loginPaused && navigator.onLine };
+    const blocked = () => loginPaused || (document.hidden && !hiddenAsked);
+    const pass = {
+      canContinue: () => (forced || !document.hidden) && !loginPaused && navigator.onLine,
+      get hidden() { return forced; },
+    };
 
     function state() {
       return { running: running !== null, requested, scheduled: timer !== null, delay, loginPaused, pending: lastPending };
@@ -96,7 +104,10 @@
       try {
         do {
           requested = false;
-          if (navigator.onLine && !blocked()) {
+          const runnable = !blocked();
+          forced = hiddenAsked;
+          hiddenAsked = false;
+          if (navigator.onLine && runnable) {
             if ((await flush(pass)) === "login") pauseForLogin();
           }
           lastPending = await pending();
@@ -108,6 +119,8 @@
         // Synchronous with the loop's last check: a request from here on
         // starts a new pass instead of joining one that has already decided.
         running = null;
+        forced = false;
+        hiddenAsked = false;
       }
       if (failed) {
         emit("error");
@@ -128,15 +141,17 @@
 
     // Resolves to state() once the pass this request joined or started ends;
     // at once while hidden or login-paused.
-    function request({ resume = false } = {}) {
+    function request({ resume = false, hidden = false } = {}) {
       if (resume) {
         loginPaused = false;
         delay = FIRST_DELAY;
       }
       requested = true;
+      if (hidden) hiddenAsked = true;
       stopTimer();
       if (running) return running;
       if (blocked()) {
+        hiddenAsked = false;
         emit(loginPaused ? "login-paused" : "hidden");
         return Promise.resolve(state());
       }

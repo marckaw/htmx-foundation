@@ -88,7 +88,7 @@
     region.hidden = false;
     region.append(toast);
     liftToasts();
-    if (!error) toast._timer = setTimeout(() => removeToast(toast), undo ? 8000 : 4000);
+    if (!error) toast._timer = setTimeout(() => removeToast(toast), undo || actions.length ? 8000 : 4000);
     return toast;
   }
   window.ui = Object.assign(window.ui || {}, { notify, dismiss: removeToast });
@@ -373,6 +373,9 @@
     if (type) return type === 'app:visible';
     return /\bevery\b/.test(detail.elt?.getAttribute?.('hx-trigger') || '');
   }
+  // A request the user did not make: its failure is not news about anything they did. `app:refetch` marks a page's
+  // own refetch after a change; unlike a poll it is not held back while the user types.
+  const failsSilently = (detail) => isBackground(detail) || detail.requestConfig?.triggeringEvent?.type === 'app:refetch';
   document.addEventListener('htmx:beforeRequest', (event) => {
     if (event.defaultPrevented) return;
     const element = event.detail.elt;
@@ -395,7 +398,7 @@
     if (event.detail.failed) {
       // A server-rendered error partial (X-UI-Partial) is its own message; a
       // background poll that fails (offline, server restart) is silent and retries.
-      if (event.detail.xhr?.getResponseHeader('X-UI-Partial') !== '1' && !isBackground(event.detail)) {
+      if (event.detail.xhr?.getResponseHeader('X-UI-Partial') !== '1' && !failsSilently(event.detail)) {
         feedback(element, 'Could not complete that action. Please try again.', true);
       }
     } else if ((event.detail.xhr?.status || 200) < 400 && !raisedError(event.detail.xhr)) {
@@ -404,7 +407,7 @@
     }
   });
   document.addEventListener('htmx:sendError', (event) => {
-    if (isBackground(event.detail)) return;
+    if (failsSilently(event.detail)) return;
     feedback(event.detail.elt, 'Connection lost. Please try again when you are online.', true);
   });
   // A server error partial that sets `X-UI-Partial: 1` is swapped into its

@@ -17,6 +17,7 @@ SCRIPTS = (
     ("js/combobox.js", True),
     ("js/carousel.js", True),
     ("js/outbox-sync.js", True),
+    ("js/write-queue.js", True),
 )
 
 # Loaded by a service worker through importScripts, never by a page.

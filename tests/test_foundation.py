@@ -673,6 +673,21 @@ def test_poll_guard_skips_background_refreshes_while_the_user_is_typing(browser)
         page.close()
 
 
+@pytest.mark.parametrize("event, errors", [("new Event('app:refetch')", 0), ("null", 1)])
+def test_a_pages_own_refetch_fails_silently_and_is_not_held_back_by_typing(browser, event, errors):
+    page = page_for(browser, '<div id="list"><input id="note" name="note" type="text"></div>')
+    try:
+        page.route('**/gone', lambda route: route.abort())
+        page.focus('#note')
+        page.keyboard.type('draft')
+        with page.expect_request('**/gone'):
+            page.evaluate("htmx.ajax('GET', '/gone', {source: '#list', target: '#list', event: %s}).catch(() => {})" % event)
+        page.wait_for_timeout(300)
+        expect(page.locator('.toast--error')).to_have_count(errors)
+    finally:
+        page.close()
+
+
 def test_user_triggered_refreshes_are_never_skipped_by_the_poll_guard(browser):
     body = ('<div id="list"><input id="note" name="note" type="text"></div>'
             '<button id="go" hx-get="/poll" hx-target="#list">Refresh</button>')

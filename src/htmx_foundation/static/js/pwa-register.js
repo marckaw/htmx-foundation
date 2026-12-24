@@ -29,3 +29,25 @@ window.warmPages = async (urls) => {
     active.postMessage({ type: "pages:warm", urls }, [port2]);
   });
 };
+
+// Keeps the given pages fresh in the worker's page cache: warmed after load at most hourly, and again whenever a new
+// worker takes over, because its page cache starts empty. The time is stored only when every page was stored (a
+// logged-out fetch is redirected to the login page, which the worker does not cache).
+window.keepPages = (urls) => {
+  if (!("serviceWorker" in navigator)) return;
+  const key = `pwa:kept-at:${urls.join(" ")}`;
+  const hour = 60 * 60 * 1000;
+  const warm = async (always) => {
+    if (!navigator.onLine || !navigator.serviceWorker.controller) return; // without a worker nothing is cached
+    let last = 0;
+    try { last = Number(localStorage.getItem(key)) || 0; } catch { return; }
+    const now = Date.now();
+    if (!always && now >= last && now - last < hour) return; // a time in the future (clock set back) refetches
+    if (!(await window.warmPages(urls))) return;
+    try { localStorage.setItem(key, String(now)); } catch { /* private mode: warmed again next load */ }
+  };
+  // The first worker taking control counts too: it fires controllerchange with an empty cache.
+  navigator.serviceWorker.addEventListener("controllerchange", () => warm(true));
+  if (document.readyState === "complete") warm(false);
+  else window.addEventListener("load", () => warm(false), { once: true });
+};

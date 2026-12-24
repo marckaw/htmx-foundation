@@ -161,6 +161,8 @@ All are dependency-free and use delegated events, so HTMX-replaced fragments nee
   - Request feedback: pending state on the triggering control; 4xx responses are not swapped unless the server sets
     `X-UI-Partial: 1` (use it for rendered error partials). A `[data-feedback-scope]` or `[data-request-feedback]`
     region keeps its message inline.
+  - A page's own refetch after a change (`htmx.ajax("GET", url, {source, target, event: new Event("app:refetch")})`) fails
+    without an error message, as a background refresh does, but the poll guard below never skips it.
   - Scroll anchoring across swaps: it records the screen position of the triggering element's id'd ancestors and
     neighbours, and scrolls by the difference afterwards. After a deletion it anchors on what sits above. Give list items
     stable `id`s. Set `htmx.config.defaultFocusScroll = false`.
@@ -186,12 +188,55 @@ All are dependency-free and use delegated events, so HTMX-replaced fragments nee
   hand-written input is wrapped on first focus.
 - **`carousel.js`**: the counter, previous and next buttons, thumbnails and the lightbox dialog for `carousel` markup. A
   caption block rendered by `carousel_slide` sits in a `<template>`; listen for `carousel:info` on the dialog to adjust it.
-- **`pwa-register.js`**: registers `/sw.js` (your worker, served from the site root) and asks the active worker to claim an uncontrolled page (`pwa:claim`). `warmPages(urls)` asks the worker to keep pages for offline use (PWA rules, 4).
+- **`pwa-register.js`**: registers `/sw.js` (your worker, served from the site root) and asks the active worker to claim an uncontrolled page (`pwa:claim`). `warmPages(urls)` asks the worker to keep pages for offline use; `keepPages(urls)` does so after load at most hourly and for each new worker (PWA rules, 4).
 - **`outbox-sync.js`**: `outboxSync.create({name, flush, pending, onLoginExpired})` schedules replays of queued offline
   writes: serialized passes, retries at 5/10/20/30 s, pauses while hidden or logged out, a 10 s POST deadline
-  (`outboxSync.postWithDeadline`). Your app keeps the storage and the acknowledgement rules. Create it at or after
-  `DOMContentLoaded`: the script is deferred.
+  (`outboxSync.postWithDeadline`). `request({hidden: true})` runs one pass on a page being hidden (`pass.hidden` is
+  true: send with `keepalive`). `write-queue.js` is built on it. Create it at or after `DOMContentLoaded`: the script
+  is deferred.
+- **`write-queue.js`**: the offline write queue (below).
 - **`sw-pages.js`**: not a page script: your service worker loads it for its page path (PWA rules, 4).
+
+## Offline write queue
+
+`write-queue.js` stores a write in IndexedDB first, even when the server is reachable, then sends it as JSON. Create it at or after `DOMContentLoaded`:
+
+```js
+const queue = writeQueue.create({
+  name: "shop",                       // database "shop-queue"
+  kinds: {
+    price: {
+      url: "/api/price",
+      body: (entry) => ({item: entry.data.item, cents: entry.data.cents, seen: entry.seen}),
+      value: (entry) => entry.data.cents,              // optional: what `seen` compares
+      typed: (entry) => `$${entry.data.cents / 100}`,  // optional: what the refusal toast says was entered
+      undone: (entry) => null,                         // optional: {data, label} that stays queued after an undo
+    },
+  },
+  paint: (entries) => {},             // draw every queued mark
+  synced: (results) => {},            // [{entry, body}] after a pass that sent something; may return a promise
+  refresh: () => {},                  // optional: refetch (as `app:refetch`, see `ui.js`) after a refusal or a send by another tab; on removing an attempted entry (default reload)
+  statusNote: "Totals don't include them.",            // optional, appended to the count line
+  legacy: [{database: "shop-outbox", queue: "writes", parked: "failed", keepDatabase: false,
+            convert: (record, {parked}) => ({kind: "price", data: {}, label: "..."})}],
+});
+await queue.add({kind: "price", key: "item:7", data: {item: 7, cents: 250}, seen: [200], label: "Milk"});
+await queue.undo(id);     // the user's Undo or Remove: waits for a send in progress, says when it is too late
+await queue.remove(id);   // without waiting or messages; false when it is being sent or is gone
+await queue.list();       // waiting entries, oldest first
+await queue.flush();      // true when nothing is left waiting
+```
+
+- **Entries** are `{id, kind, key, data, seen, label, queued_at, queued_on, seq, claimed, attempted}`. `id` is new on every `add` and is sent as `client_id` (a `body` that returns its own `client_id` overrides it). One entry waits per `key`; a new one replaces it and goes to the end. `queued_on` is the device's date.
+- **`add`** resolves `{status, body, error, code}` with `status` `sent`, `queued`, `refused`, `removed` (taken back while `add` waited) or `failed` (not stored; the queue shows the message, the app puts the page back). `urgent: true` sends from a page being hidden. `form`: while that element is connected, a refusal is returned and the entry dropped; without it the entry is parked.
+- **`seen`** is a list of the values the user was looking at. A replaced entry hands its own on, plus its `value` if it may have reached the server. The value the server last took under the key is added too, since the page may not show it yet.
+- **`undone`** runs when the user takes an entry back (`queue.undo` or the Remove button; `queue.remove` never calls it). Return `{data, label}` to keep a part of it waiting under the same kind and key, such as an amount typed before an action that used it, or null to keep nothing.
+- **Answers:** a 2xx with JSON `ok: true` removes the entry. 401 or a redirect pauses for login. 408, 429, 5xx, a network error, the 10 s deadline and any other answer keep it. Any other 4xx parks it: answer `{ok: false, error, code, current, retry}`, `error` a full sentence, `retry: false` when a resend cannot succeed, `code: "changed"` with `current` for a conflict (the toast's Retry then reads "Keep mine" and resends with `seen: [current]`).
+- **The server** records each `client_id` once, in the same transaction as the change (Base's `applied_writes` module).
+- **`paint`** runs on load, after each htmx settle and after every add, remove, sync and park. First clear every mark it made, then draw the current ones; never overwrite a focused field. `writeQueue.badge(entry)` returns the "queued" badge with its Remove button, hidden for the first second; the queue handles the tap.
+- The shell's `#queue-status` line counts what is waiting. A page without the shell adds `<p id="queue-status" class="queue-status" role="status" hidden></p>`.
+- **Legacy:** old entries are imported before the first send under key `<kind>:<id>`, keep their id as `client_id` (`convert` may return `id`), and the old database is deleted once empty unless `keepDatabase`. Set `keepDatabase` when the app's old code has no `onversionchange` handler that closes its connection: a tab still running it would block the delete, then lose what it queued meanwhile.
+- Entries send only while the app is open, or once as it goes to the background.
 
 ## PWA rules
 
