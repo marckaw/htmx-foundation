@@ -142,6 +142,13 @@
     event.preventDefault();
   });
 
+  // A filter panel that was closed stays closed across a swap (restore, below); one that was never
+  // open is left to the server, which may render it open to show a filter it has just applied.
+  document.addEventListener('toggle', (event) => {
+    const details = event.target;
+    if (details.matches?.('.filter-disclosure')) details.toggleAttribute('data-shut', !details.open);
+  }, true);
+
   // Return position. Leaving a page by a plain link or form and coming
   // back to it (Edit then Cancel or Save, a form that redirects to its own page)
   // used to land at the top, at a #hash or at an app's start point. On leaving,
@@ -192,7 +199,8 @@
     });
     const open = [];
     for (let d = element.closest('details[id][open]'); d; d = d.parentElement?.closest('details[id][open]')) {
-      if (!d.matches('.dropdown')) open.push(d.id);
+      // A filter panel's id is for swaps: after Apply the next page shows it as the server renders it.
+      if (!d.matches('.dropdown, .filter-disclosure')) open.push(d.id);
     }
     const map = readReturns();
     map[location.pathname] = { search: location.search, tops, order: Object.keys(tops), open, y: Math.round(scrollY), at: Date.now() };
@@ -424,7 +432,7 @@
   });
   // A swap replaces a whole region. Before it, record what the user is looking
   // at; after it, put things back so nothing jumps:
-  //  - open <details id> stay open;
+  //  - open <details id> stay open, and a filter panel the user closed stays closed;
   //  - scroll anchor: the triggering element's closest [id] (or, if that goes
   //    away, its neighbours' ids) keeps its viewport position; a deletion
   //    anchors on what sits above the removed element, so the page stays still
@@ -518,6 +526,8 @@
     return {
       ids, anchors, tops, focus, targetId: target.id,
       open: Array.from(target.querySelectorAll('details[id][open]'), (details) => details.id),
+      // Only filter panels: elsewhere a swap may open a section to show what it brought.
+      shut: Array.from(target.querySelectorAll('.filter-disclosure[id][data-shut]:not([open])'), (details) => details.id),
     };
   }
   function findFocus(info) {
@@ -576,6 +586,7 @@
   });
   function restore(info, target, xhr) {
     info.open.forEach((id) => { const details = document.getElementById(id); if (details) details.open = true; });
+    info.shut.forEach((id) => { const details = document.getElementById(id); if (details) details.open = false; });
     // Scroll: the first anchor that still exists goes back to where it was.
     const anchorId = info.anchors.find((id) => info.tops[id] !== undefined && document.getElementById(id)?.getClientRects().length);
     if (anchorId) {

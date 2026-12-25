@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.14.0 - 2026-12-25
+
+- `write-queue.js`: `add()` takes `waiting` (and `undo`) and shows the "It will sync when connected." toast itself; new `queue.refused()`, also passed to `paint`; Retry, Discard and a `replaces` drop repaint the other open tabs.
+- `filter_disclosure`: a swap keeps the panel open or closed as the user left it. The panel has a new id, `filters` (`panel_id=` changes it); check for an element of your own with that id.
+
 ## v0.13.0 - 2026-12-25
 
 - `write-queue.js`: `add()`'s promise has `stored`, which says when the device holds the write; a kind with `replaces: true` drops the refused writes a newer one replaces; a replaced write keeps its "queued" mark; importing an old store keeps the order of old entries and never overwrites a later one; `flush()` sends again after a login pause.

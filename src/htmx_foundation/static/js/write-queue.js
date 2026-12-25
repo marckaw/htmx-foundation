@@ -2,10 +2,10 @@
 // when the server is reachable, then sent through outbox-sync.js (loaded before
 // this file). The app says what its writes are and how the page shows them;
 // this file owns the store, the requests, what each answer means, the parked
-// toast, the "queued" mark and the count line.
+// toast, the "will sync" toast, the "queued" mark and the count line.
 //
 //   const queue = writeQueue.create({ name, kinds, paint, synced, statusNote, refresh, legacy });
-//   await queue.add({ kind, key, data, seen, label, urgent, form }); // {status, body, error, code}
+//   await queue.add({ kind, key, data, seen, label, urgent, form, waiting, undo }); // {status, body, error, code}
 //
 // The README ("Offline write queue") documents the options and the server's side.
 (function () {
@@ -13,12 +13,15 @@
 
   const ENTRIES = "entries"; // waiting to be sent, one per key
   const PARKED = "parked"; // refused by the server, waiting for Retry or Discard
-  const SHOW_AFTER = 1000; // an entry sent sooner than this shows no badge and no count line
+  const SHOW_AFTER = 1000; // an entry sent sooner than this shows no badge, count line or "will sync" toast
   const LOGIN_MESSAGE = "You're logged out. Log in to sync your saved changes.";
   const SAVE_FAILED = "Could not save this on your device. Try again.";
 
   const queues = [];
   const notify = (message, options) => window.ui?.notify(message, options);
+  // The confirmation on screen; `notify` keeps at most one.
+  const confirmation = () => document.querySelector("#request-feedback .toast:not(.toast--error)");
+  let announced = 0; // numbers the writes that ask for the "will sync" toast, in the order they were made
 
   function uuid() {
     if (crypto.randomUUID) return crypto.randomUUID();
@@ -81,6 +84,7 @@
     let parkedToast = null;
     let showTimer = null;
     let loggedOut = false;
+    let waitingNotice = null; // {id, toast, what}: the "will sync" toast last shown
 
     // One shared connection. A failed open is not cached; a version change from another tab closes this one.
     function openDb() {
@@ -269,6 +273,57 @@
       ? navigator.locks.request(lockName, importLegacy).catch((error) => console.error(`${name} queue: import failed`, error))
       : Promise.resolve();
 
+    // --- the "will sync" toast -------------------------------------------------------------------
+
+    const waitingText = (what) => `${what} It will sync ${loggedOut ? "after you log in" : "when connected"}.`;
+
+    // Closes the toast of the entry with `id`: it no longer waits.
+    function dropNotice(id) {
+      if (waitingNotice?.id !== id) return;
+      window.ui?.dismiss(waitingNotice.toast);
+      waitingNotice = null;
+    }
+
+    // An entry stopped waiting here (sent, refused, replaced or taken back): its toast closes, in any tab.
+    function left(id) {
+      dropNotice(id);
+      tabs.postMessage({ left: id });
+    }
+
+    // The toast follows a login pause, as the count line does.
+    function rewordNotice() {
+      if (!waitingNotice) return;
+      const line = waitingNotice.toast.querySelector(".toast-text");
+      const text = waitingText(waitingNotice.what);
+      if (line.textContent !== text) line.textContent = text;
+    }
+
+    // A write still waiting after SHOW_AFTER, or known to be queued before that, says so, with an Undo. Not over a
+    // confirmation made since the write: that one keeps its Undo, and the write has its mark's Remove.
+    async function announce(adding, id, what, takeBack) {
+      const order = ++announced;
+      const before = confirmation();
+      const result = await Promise.race([adding, new Promise((resolve) => setTimeout(resolve, SHOW_AFTER, null))]);
+      if (result && result.status !== "queued") return;
+      const entry = (await list()).find((waiting) => waiting.id === id);
+      if (!entry) return; // sent, replaced or taken back meanwhile
+      const showing = confirmation();
+      // An earlier write's toast is not newer than this write, whenever it appeared.
+      if (showing && showing !== before && !(showing.queuedOrder < order)) return;
+      const onClick = () => {
+        Promise.resolve()
+          .then(() => (takeBack ? takeBack(entry) : undo(entry.id)))
+          .catch((error) => {
+            console.error(`${name} queue: could not undo the write`, error);
+            notify("Could not undo that. The change is still waiting.", { error: true });
+          });
+      };
+      const toast = notify(waitingText(what), { actions: [{ label: "Undo", secondary: true, onClick }] });
+      if (!toast) return;
+      toast.queuedOrder = order;
+      waitingNotice = { id, toast, what };
+    }
+
     // --- painting --------------------------------------------------------------------------------
 
     function showCount(entries) {
@@ -294,31 +349,35 @@
       if (waits.length) showTimer = setTimeout(repaint, Math.min(...waits));
     }
 
+    // What follows the waiting entries besides the app's own marks.
+    function showWaiting(entries) {
+      rewordNotice();
+      showCount(entries);
+      scheduleShow(entries);
+    }
+
     async function updateCount() {
       try {
-        const entries = await list();
-        showCount(entries);
-        scheduleShow(entries);
+        showWaiting(await list());
       } catch (error) {
         console.error(`${name} queue: could not count the queue`, error);
       }
     }
 
     async function repaint() {
-      let entries;
+      let stored;
       try {
-        entries = await list();
+        stored = await readAll();
       } catch (error) {
         console.error(`${name} queue: could not read the queue`, error);
         return;
       }
       try {
-        paint?.(entries);
+        paint?.(stored.entries, stored.parked);
       } catch (error) {
         console.error(`${name} queue: paint failed`, error);
       }
-      showCount(entries);
-      scheduleShow(entries);
+      showWaiting(stored.entries);
     }
 
     // --- sending ---------------------------------------------------------------------------------
@@ -337,7 +396,7 @@
       );
     }
 
-    const refused = (status) => status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429;
+    const isRefusal = (status) => status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429;
 
     // A refusal: dropped when the form that sent it is still waiting, else kept for the parked toast. True
     // when it was kept.
@@ -347,6 +406,7 @@
         entries.delete(entry.key);
         if (!formOpen) parked.put({ ...record, ...refusal, claimed: false, attempted: false });
       });
+      left(entry.id);
       return !formOpen;
     }
 
@@ -355,7 +415,6 @@
     async function flush(pass) {
       await ready;
       await Promise.all([...writes]);
-      loggedOut = false; // a pass runs only when not paused for login
       const sent = [];
       let parkedAny = false;
       let stale = false; // a row control's write was refused: the page may show what the server no longer holds
@@ -388,16 +447,18 @@
             loggedOut = true;
             return "login";
           }
+          loggedOut = false;
           if (response.ok && body?.ok === true) {
             const value = kinds[entry.kind].value?.(entry);
             acknowledged.set(entry.key, value);
             tabs.postMessage({ key: entry.key, value });
             await ifCurrent(entry.key, entry.id, (entries) => entries.delete(entry.key));
+            left(entry.id); // not only after the pass: a later entry may hold that for a while
             outcomes.set(entry.id, { status: "sent", body });
             sent.push({ entry, body });
             continue;
           }
-          if (refused(response.status)) {
+          if (isRefusal(response.status)) {
             const refusal = {
               error: typeof body?.error === "string" ? body.error : `The server refused it (error ${response.status}).`,
               code: body?.code,
@@ -433,9 +494,14 @@
       if (parkedAny) await showParked();
     }
 
-    // Another tab sent or parked entries, some of them perhaps this tab's own, or removed a parked one.
+    // Another tab sent or parked entries, some of them perhaps this tab's own, or removed or requeued a parked one.
     tabs.onmessage = async ({ data }) => {
+      if (data.left) {
+        dropNotice(data.left);
+        return;
+      }
       if (data.dropped) {
+        await repaint(); // `paint` draws the parked entries too
         if (parkedToast?.isConnected) showParked(); // not one the user has closed
         return;
       }
@@ -489,6 +555,7 @@
           };
         };
       });
+      tabs.postMessage({ dropped: true });
       await repaint();
       await showParked();
       sync.request({ resume: true });
@@ -496,6 +563,7 @@
 
     async function discard(id) {
       await transact("readwrite", (entries, parked) => { parked.delete(id); });
+      tabs.postMessage({ dropped: true });
       await repaint();
       await showParked();
     }
@@ -533,15 +601,19 @@
     // --- the app's calls -------------------------------------------------------------------------
 
     // Stores the write, replacing any waiting one under its key, then tries to send it. The promise it returns has
-    // `stored`, which settles as soon as the device holds the write (or cannot).
-    function add({ kind, key, data = {}, seen = [], label = "", urgent = false, form = null }) {
+    // `stored`, which settles as soon as the device holds the write (or cannot). `waiting`, what happened, asks for
+    // the "will sync" toast; `undo` replaces that toast's `queue.undo(entry.id)`.
+    function add({ kind, key, data = {}, seen = [], label = "", urgent = false, form = null, waiting = "",
+      undo: takeBack = null }) {
       const id = uuid();
       const entry = { id, kind, key, data, seen, label, queued_at: Date.now(), queued_on: localDay() };
       if (form) forms.set(id, form);
       let dropped = false; // this write took a parked one with it
+      let replaced; // the id of the waiting one it took over from
       const write = transact("readwrite", (entries, parked) => {
         withNextSeq(entries, parked, (seq, queued, refusals) => {
           const old = queued.find((record) => record.key === key);
+          replaced = old?.id;
           entry.waiting_since = waitingSince(old ?? entry); // a replaced write's mark must not blink
           if (old) entry.seen = handedOn(old);
           else {
@@ -572,6 +644,7 @@
             notify(SAVE_FAILED, { error: true, sticky: true });
             return { status: "failed" };
           }
+          if (replaced) left(replaced);
           repaint();
           if (dropped) {
             showParked(); // its toast closes, or shows the next one
@@ -592,6 +665,10 @@
       };
       const result = settle();
       result.stored = stored;
+      if (waiting) {
+        announce(result, id, waiting, takeBack)
+          .catch((error) => console.error(`${name} queue: could not say that the write is waiting`, error));
+      }
       return result;
     }
 
@@ -618,6 +695,7 @@
         }));
       if (!removed) return null;
       outcomes.set(id, { status: "removed" });
+      left(id);
       await repaint();
       return removed;
     }
@@ -646,6 +724,9 @@
       return true;
     }
 
+    // The parked entries, oldest first.
+    const refused = async () => (await readAll()).parked;
+
     async function flushAll() {
       await ready;
       await sync.request({ resume: true }); // the user's own action: they may have logged in again elsewhere
@@ -661,7 +742,7 @@
     else load();
 
     queues.push({ list, undo });
-    return { add, remove, undo, list, flush: flushAll };
+    return { add, remove, undo, list, refused, flush: flushAll };
   }
 
   document.addEventListener("click", async (event) => {

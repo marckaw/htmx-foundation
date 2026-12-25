@@ -85,12 +85,13 @@
    build it with {% set search %}…{% endset %}) stays visible; the call block
    (selects, pill-nav, segmented) folds into "Filters & sort (n)". `attrs` go on
    the form, e.g. hx-get / hx-target / hx-trigger. count = active filters; pass
-   count_id when an htmx response refreshes the count out of band. #}
-{% macro filter_disclosure(count=0, search='', label='Filters & sort', attrs={}, open=false, count_id='') -%}
+   count_id when an htmx response refreshes the count out of band. panel_id is what
+   keeps the panel open or closed across a swap: give each filter bar on a page its own. #}
+{% macro filter_disclosure(count=0, search='', label='Filters & sort', attrs={}, open=false, count_id='', panel_id='filters') -%}
 <form class="filter-bar" method="get"{{ attrs|xmlattr }}>
   {{ search }}
-  <details class="disclosure filter-disclosure"{% if open %} open{% endif %}>
-    <summary><span>{{ label }}</span><span class="filter-count"{% if count_id %} id="{{ count_id }}"{% endif %}>{% if count %}({{ count }}){% endif %}</span></summary>
+  <details class="disclosure filter-disclosure" id="{{ panel_id }}"{% if open %} open{% endif %}>
+    <summary data-focus-key="{{ panel_id }}"><span>{{ label }}</span><span class="filter-count"{% if count_id %} id="{{ count_id }}"{% endif %}>{% if count %}({{ count }}){% endif %}</span></summary>
     <div class="disclosure-panel">{{ caller() }}</div>
   </details>
 </form>

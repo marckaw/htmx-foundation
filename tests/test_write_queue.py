@@ -44,7 +44,8 @@ document.addEventListener("DOMContentLoaded", () => {
       typed: (e) => `$${e.data.amount}`,
       undone: (e) => (e.data.keep ? {data: {amount: e.data.keep}, label: `Kept ${e.label}`} : null),
     }},
-    paint: (entries) => {
+    paint: (entries, refused) => {
+      window.paintedRefused = refused.map((r) => r.data.amount);
       const rows = document.getElementById("rows");
       rows.replaceChildren(...entries.map((entry) => {
         const row = document.createElement("div");
@@ -718,6 +719,249 @@ def test_what_a_replacing_write_removed_stays_removed_after_a_reload(context, si
     assert parked(page) == []
     assert [e["data"]["amount"] for e in entries(page)] == [6]
     expect(toast(page)).to_have_count(0)
+
+
+# --- the "will sync" toast ------------------------------------------------------------------------
+
+LATER = " It will sync when connected."
+
+
+def waiting_toast(page):
+    return page.locator(".toast:not(.toast--error)")
+
+
+def start(page, amount, key="a", undo="null"):
+    """Adds a write that asks for the toast, without waiting for its answer."""
+    page.evaluate(f"""() => {{ window.queue.add({{kind: 'set', key: '{key}', data: {{amount: {amount}}},
+        label: 'Row {key}', seen: [1], waiting: 'Saved.', undo: {undo}}}); }}""")
+
+
+def test_a_queued_write_says_so_until_it_is_sent(context, page, site):
+    context.set_offline(True)
+    start(page, 5)
+    expect(waiting_toast(page)).to_have_text("Saved." + LATER + "Undo")
+    reconnect(context, page)
+    expect(waiting_toast(page)).to_have_count(0)
+
+
+def test_a_write_sent_at_once_says_nothing(page, site):
+    start(page, 5)
+    wait_until(lambda: not entries(page) and site.received)
+    page.wait_for_timeout(1300)
+    expect(waiting_toast(page)).to_have_count(0)
+
+
+def test_a_slow_send_says_so_after_a_second_and_closes_when_answered(page, site):
+    site.hold = Event()
+    start(page, 5)
+    expect(waiting_toast(page)).to_contain_text("Saved." + LATER)
+    site.hold.set()
+    expect(waiting_toast(page)).to_have_count(0)
+
+
+def test_a_sent_write_closes_its_toast_while_a_later_one_is_still_out(context, page, site):
+    context.set_offline(True)
+    add(page, 6, key="b")
+    start(page, 5)  # goes after b
+    add(page, 7, key="c")
+    expect(waiting_toast(page)).to_contain_text("Saved.")
+    holds = []
+    page.route("**/api/set", lambda route: holds.append(route) if route.request.post_data_json["name"] == "c"
+               else route.continue_())
+    context.set_offline(False)
+    wait_until(lambda: page.evaluate("1") and holds)  # evaluate lets the route handler run
+    expect(waiting_toast(page)).to_have_count(0, timeout=3000)
+    holds[0].continue_()
+
+
+def test_a_refused_write_closes_its_toast(page, site):
+    site.hold = Event()
+    site.script = [NO]
+    start(page, 5)
+    expect(waiting_toast(page)).to_contain_text("Saved.")
+    site.hold.set()
+    expect(toast(page)).to_contain_text("Row a was not saved.")
+    expect(waiting_toast(page)).to_have_count(0)
+
+
+@pytest.mark.parametrize("way", ["replaced", "removed"])
+def test_a_replaced_or_removed_write_closes_its_toast(context, page, way):
+    context.set_offline(True)
+    start(page, 5)
+    expect(waiting_toast(page)).to_contain_text("Saved.")
+    if way == "replaced":
+        add(page, 6)
+    else:
+        page.get_by_role("button", name="Remove queued change: Row a").click()
+    expect(waiting_toast(page)).to_have_count(0)
+
+
+def test_a_write_replaced_within_the_delay_says_nothing(page, site):
+    site.hold = Event()
+    start(page, 5)
+    page.evaluate("""() => { window.queue.add({kind: 'set', key: 'a', data: {amount: 6}, label: 'Row a'}); }""")
+    page.wait_for_timeout(1300)
+    expect(waiting_toast(page)).to_have_count(0)
+
+
+def start_two(page, between=""):
+    """Two writes that ask for the toast, the second made before the first one's is due."""
+    page.evaluate(f"""() => {{
+        const write = (key, waiting) => window.queue.add(
+            {{kind: 'set', key, data: {{amount: 5}}, label: `Row ${{key}}`, seen: [1], waiting}});
+        write('a', 'First.'); {between} write('b', 'Second.');
+    }}""")
+
+
+@pytest.mark.parametrize("sends", ["offline", "hanging"])
+def test_a_newer_confirmation_is_not_replaced_by_the_waiting_toast(context, page, site, sends):
+    if sends == "offline":
+        context.set_offline(True)  # known to be queued at once
+    else:
+        site.hold = Event()  # said after a second
+    page.evaluate("""() => {
+        window.queue.add({kind: 'set', key: 'a', data: {amount: 5}, label: 'Row a', seen: [1], waiting: 'Saved.'});
+        window.ui.notify('Newer.');
+    }""")
+    page.wait_for_timeout(1300)
+    expect(waiting_toast(page)).to_have_text("Newer.")
+    expect(page.get_by_role("button", name="Remove queued change: Row a")).to_be_visible()
+
+
+def test_an_older_confirmation_is_replaced_by_the_waiting_toast(context, page):
+    context.set_offline(True)
+    page.evaluate("() => window.ui.notify('Older.')")
+    start(page, 5)
+    expect(waiting_toast(page)).to_have_text("Saved." + LATER + "Undo")
+
+
+@pytest.mark.parametrize("sends", ["offline", "hanging"])
+def test_the_newer_of_two_waiting_writes_has_the_toast(context, page, site, sends):
+    if sends == "offline":
+        context.set_offline(True)
+    else:
+        site.hold = Event()
+    start_two(page)
+    expect(waiting_toast(page)).to_contain_text("Second.")
+    page.wait_for_timeout(300)
+    expect(waiting_toast(page)).to_contain_text("Second.")
+
+
+def test_the_toasts_undo_takes_the_write_back(context, page, site):
+    context.set_offline(True)
+    start(page, 5)
+    waiting_toast(page).get_by_role("button", name="Undo").click()
+    wait_until(lambda: not entries(page))
+
+
+def test_an_apps_own_undo_replaces_the_plain_one(context, page, site):
+    context.set_offline(True)
+    start(page, 5, undo="(entry) => { window.taken = [entry.key, entry.data.amount]; }")
+    waiting_toast(page).get_by_role("button", name="Undo").click()
+    page.wait_for_function("() => window.taken")
+    assert page.evaluate("window.taken") == ["a", 5]
+    assert [e["data"]["amount"] for e in entries(page)] == [5]
+
+
+@pytest.mark.parametrize("way", ["replaced", "removed"])
+def test_what_another_tab_replaces_or_removes_closes_the_toast(context, page, site, way):
+    other = open_page(context, site)
+    context.set_offline(True)
+    start(page, 5)
+    expect(waiting_toast(page)).to_contain_text("Saved.")
+    if way == "replaced":
+        add(other, 6)
+    else:
+        assert other.evaluate("async () => window.queue.remove((await window.queue.list())[0].id)") is True
+    expect(waiting_toast(page)).to_have_count(0)
+
+
+def test_an_undo_that_fails_says_so(context, page):
+    context.set_offline(True)
+    start(page, 5, undo="() => Promise.reject(new Error('no'))")
+    waiting_toast(page).get_by_role("button", name="Undo").click()
+    expect(toast(page)).to_contain_text("Could not undo that.")
+
+
+def test_logged_out_the_toast_says_to_log_in(page, site):
+    site.script = [(401, {})]
+    start(page, 5)
+    expect(waiting_toast(page)).to_have_text("Saved. It will sync after you log in.Undo")
+    site.hold = Event()
+    site.script = [(401, {})]
+    page.evaluate("() => { window.queue.flush(); }")  # a resumed pass still out: nothing learned yet
+    wait_until(lambda: len(site.received) == 2)
+    page.evaluate("document.body.dispatchEvent(new Event('htmx:afterSettle', {bubbles: true}))")
+    page.wait_for_timeout(300)
+    expect(waiting_toast(page)).to_contain_text("after you log in")
+    site.hold.set()
+    site.hold = None
+    assert page.evaluate("window.queue.flush()") is True
+    expect(waiting_toast(page)).to_have_count(0)
+
+
+def test_a_login_found_expired_after_the_toast_rewords_it(page, site):
+    site.hold = Event()
+    site.script = [(401, {})]
+    start(page, 5)
+    expect(waiting_toast(page)).to_contain_text("Saved." + LATER)
+    site.hold.set()
+    expect(waiting_toast(page)).to_contain_text("Saved. It will sync after you log in.")
+
+
+def test_another_tabs_send_closes_the_toast(context, page, site):
+    site.script = [(503, {})]
+    start(page, 5)
+    expect(waiting_toast(page)).to_contain_text("Saved.")
+    other = open_page(context, site)  # its first pass sends the entry, before this tab's retry
+    wait_until(lambda: not entries(other))
+    expect(waiting_toast(page)).to_have_count(0, timeout=3000)
+
+
+# --- refused entries -----------------------------------------------------------------------------
+
+def refused(page):
+    return page.evaluate("() => window.queue.refused()")
+
+
+def painted_refused(page, amounts):
+    page.wait_for_function("(amounts) => JSON.stringify(window.paintedRefused) === amounts",
+                           arg=json.dumps(amounts, separators=(",", ":")))
+
+
+def test_refused_lists_the_parked_entries_and_paint_gets_them(context, page, site):
+    site.script = [NO, (422, {"ok": False, "error": "Never.", "retry": False})]
+    assert refused(page) == []
+    add(page, 5)
+    add(page, 6, key="b")
+    assert [(r["data"]["amount"], r["error"], r["retry"], r.get("superseded", False)) for r in refused(page)] == [
+        (5, "No.", True, False), (6, "Never.", False, False)]
+    assert entries(page) == []
+    painted_refused(page, [5, 6])
+    context.set_offline(True)
+    add(page, 7)
+    assert [r.get("superseded", False) for r in refused(page)] == [True, False]
+
+
+@pytest.mark.parametrize("button, left", [("Discard", []), ("Retry", [])])
+def test_another_tab_is_repainted_when_a_refused_write_goes(context, page, site, button, left):
+    site.script = [NO]
+    add(page, 5)
+    other = open_page(context, site)
+    painted_refused(other, [5])
+    toast(page).get_by_role("button", name=button).click()
+    painted_refused(other, left)
+    expect(toast(other)).to_have_count(0)
+
+
+def test_another_tab_is_repainted_when_a_replacing_write_drops_a_refused_one(context, site):
+    page = open_page(context, site, "?replaces")
+    site.script = [NO, (503, {}), (503, {}), (503, {})]
+    add(page, 5)
+    other = open_page(context, site, "?replaces")
+    painted_refused(other, [5])
+    assert add(page, 6)["status"] == "queued"
+    painted_refused(other, [])
 
 
 # --- legacy import and records replaced in place -------------------------------------------------

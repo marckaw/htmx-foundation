@@ -432,6 +432,64 @@ def test_swaps_keep_open_details_open_by_id(browser):
         page.close()
 
 
+def filtered_region(marker, count):
+    """A region that refreshes itself, holding a filter bar rendered as the server would with `count` filters on."""
+    bar = render('filter_disclosure', '{% set search %}<input type="search" name="q" aria-label="Search">{% endset %}'
+                 f'{{% call filter_disclosure({count}, search, open={str(bool(count)).lower()}) %}}'
+                 '<select name="sort" aria-label="Sort"><option>Name</option></select><button>Apply</button>{% endcall %}')
+    return (f'<div id="region" data-v="{marker}" hx-get="/region" hx-target="this" hx-swap="outerHTML" '
+            f'hx-trigger="refresh">{bar}</div>')
+
+
+def refresh_filters(page, routes, marker, count):
+    routes['/region'] = {'content_type': 'text/html', 'body': filtered_region(marker, count)}
+    page.evaluate("htmx.trigger('#region', 'refresh')")
+    page.wait_for_selector(f'#region[data-v="{marker}"]')
+    page.wait_for_function("!document.querySelector('.htmx-settling')")
+
+
+def filters_open(page):
+    return page.evaluate("document.querySelector('.filter-disclosure').open")
+
+
+@pytest.mark.parametrize('count, clicks', [(0, 1), (1, 1), (0, 2)], ids=['opened', 'closed-while-filtered', 'reclosed'])
+def test_a_refresh_keeps_the_filter_panel_as_the_user_left_it(browser, count, clicks):
+    routes = {}
+    page = page_for(browser, filtered_region('1', count), routes=routes)
+    try:
+        for _ in range(clicks):
+            page.click('.filter-disclosure > summary')
+        left = filters_open(page)
+        for marker in ('2', '3'):
+            refresh_filters(page, routes, marker, count)
+            assert filters_open(page) is left, marker
+            expect(page.locator('.filter-disclosure > summary')).to_be_focused()
+    finally:
+        page.close()
+
+
+def test_a_swap_may_open_a_filter_panel_the_user_never_closed(browser):
+    routes = {}
+    page = page_for(browser, filtered_region('1', 0), routes=routes)
+    try:
+        refresh_filters(page, routes, '2', 1)  # a preset filter arrives
+        assert filters_open(page) is True
+    finally:
+        page.close()
+
+
+def test_apply_does_not_reopen_the_filter_panel_on_the_next_page(browser):
+    page = page_for(browser, filtered_region('1', 0))
+    try:
+        page.click('.filter-disclosure > summary')
+        with page.expect_navigation():
+            page.click('.filter-disclosure button')
+        page.wait_for_load_state('load')
+        assert filters_open(page) is False
+    finally:
+        page.close()
+
+
 def test_a_url_hash_opens_the_collapsed_sections_around_its_target(browser):
     body = ('<details id="outer"><summary>Outer</summary><div class="disclosure-panel"><div id="inner-target">x</div>'
             '<details id="nested"><summary>Nested</summary><p id="deep">y</p></details></div></details>')
