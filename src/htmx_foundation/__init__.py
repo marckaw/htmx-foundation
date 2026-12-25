@@ -2,7 +2,7 @@
 from .assets import SCRIPTS, STATIC_DIR, TEMPLATE_DIR, asset_url, static_paths
 from .integration import DEFAULT_SHELL, configure_templates, manifest_response, session_signed_in, static_files
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 
 __all__ = [
     "DEFAULT_SHELL",

@@ -606,7 +606,7 @@ def test_deleting_a_card_keeps_the_page_still_and_moves_focus_to_the_next_card(b
         page.wait_for_selector('#card-10', state='detached')
         assert abs(page.evaluate("document.getElementById('card-9').getBoundingClientRect().top") - above) <= 2
         assert abs(page.evaluate("document.getElementById('card-11').getBoundingClientRect().top") - removed) <= 2
-        assert page.evaluate("document.activeElement.id") == 'remove-11'  # next card's first control
+        assert page.evaluate("document.activeElement.id") == 'card-11'  # the next card itself, not a control in it
     finally:
         page.close()
 
@@ -644,6 +644,163 @@ def test_focus_returns_by_focus_key_when_the_control_has_no_id(browser):
         page.evaluate("htmx.trigger('#box', 'refresh')")
         page.wait_for_selector('#box[data-v="2"]')
         assert page.evaluate("document.activeElement.dataset.focusKey") == 'qty'
+    finally:
+        page.close()
+
+
+def ledger(rows, tag='table', hidden=()):
+    """A refetched list whose rows share their focus keys, between a control above it and one below."""
+    row, cell, box = ('tr', 'td', 'tbody') if tag == 'table' else ('div', 'div', 'div')
+    body = ''.join(
+        f'<{row} id="row-{n}"{" hidden" if n in hidden else ""}><{cell}><button class="compact" data-focus-key="toggle-{n}">Eye {n}</button>'
+        f'<input class="compact" data-focus-key="amount" name="amount" value="{n}">'
+        f'<button class="compact" data-focus-key="record" name="action" value="record">Record {n}</button>'
+        f'<details class="dropdown"><summary data-focus-key="more">More {n}</summary></details></{cell}></{row}>' for n in rows)
+    listing = f'<{box} id="rows">{body}</{box}>'
+    if tag == 'table':
+        listing = f'<table>{listing}</table>'
+    return (f'<div id="box" data-rows="{",".join(map(str, rows))}" hx-get="/box" hx-trigger="refresh" hx-target="this" hx-swap="outerHTML">'
+            f'<button class="compact" id="above">Above</button>{listing}<button class="compact" id="below">Below</button></div>')
+
+
+def refetch(page, routes, rows, **kwargs):
+    routes['/box'] = {'content_type': 'text/html', 'body': ledger(rows, **kwargs)}
+    page.evaluate("htmx.trigger('#box', 'refresh')")
+    page.wait_for_selector(f'#box[data-rows="{",".join(map(str, rows))}"]')
+    page.wait_for_function("!document.querySelector('.htmx-settling')")
+
+
+def focused(page):
+    return page.evaluate("document.activeElement.id || document.activeElement.textContent.trim()")
+
+
+@pytest.mark.parametrize('tag', ['table', 'list'])
+@pytest.mark.parametrize('key', ['amount', 'record', 'more'])
+@pytest.mark.parametrize('rows, gone, expected, after_tab', [
+    ([1, 2, 3], 2, 'row-3', 'Eye 3'),  # the next row
+    ([1, 2, 3], 3, 'row-2', 'Eye 2'),  # the last row: the previous one
+    ([1], 1, 'rows', 'below'),  # the only row: the list that held it
+], ids=['middle', 'last', 'only'])
+def test_a_removed_rows_focus_goes_to_the_neighbouring_row_itself(browser, tag, key, rows, gone, expected, after_tab):
+    routes = {}
+    pad = '<div style="height:600px">tall</div>'
+    page = page_for(browser, pad + ledger(rows, tag=tag) + pad, routes=routes)
+    try:
+        page.evaluate("window.clicks = 0; document.addEventListener('click', () => clicks++)")
+        control = page.locator(f'#row-{gone} [data-focus-key="{key}"]')
+        control.focus()
+        scroll = page.evaluate('scrollY')
+        refetch(page, routes, [n for n in rows if n != gone], tag=tag)
+        assert focused(page) == expected  # not the same control of another row, and no control at all
+        assert page.evaluate("document.activeElement.getAttribute('tabindex')") == '-1'
+        assert page.evaluate('scrollY') == scroll
+        page.keyboard.press('Enter')
+        assert page.evaluate('window.clicks') == 0
+        page.keyboard.press('Tab')
+        assert focused(page) == after_tab
+    finally:
+        page.close()
+
+
+def test_a_focused_row_survives_another_refetch_and_hands_on_when_it_goes(browser):
+    routes = {}
+    page = page_for(browser, ledger([1, 2, 3, 4]), routes=routes)
+    try:
+        page.focus('#row-2 [data-focus-key=record]')
+        refetch(page, routes, [1, 3, 4])
+        assert focused(page) == 'row-3'
+        assert page.evaluate("getComputedStyle(document.activeElement).outlineStyle") != 'none'  # keyboard users see it
+        refetch(page, routes, [1, 3, 4])
+        assert focused(page) == 'row-3'
+        refetch(page, routes, [1, 4])
+        assert focused(page) == 'row-4'
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize('out_of_reach', [
+    "document.getElementById(id).hidden = true",
+    "document.getElementById(id).style.visibility = 'hidden'",
+    "document.getElementById(id).inert = true",
+    "document.getElementById(id).remove()",
+], ids=['hidden', 'invisible', 'inert', 'removed'])
+def test_the_next_row_within_reach_takes_the_focus(browser, out_of_reach):
+    # However many rows after the removed one are out of reach, a later row still comes before an earlier one.
+    routes = {}
+    page = page_for(browser, ledger([1, 2, 3, 4, 5]), routes=routes)
+    try:
+        page.focus('#row-2 [data-focus-key=record]')
+        page.evaluate("""how => document.body.addEventListener('htmx:afterSwap',
+            () => ['row-3', 'row-4'].forEach(id => new Function('id', how)(id)), {once: true})""", out_of_reach)
+        refetch(page, routes, [1, 3, 4, 5])
+        assert focused(page) == 'row-5'
+    finally:
+        page.close()
+
+
+def test_a_removed_row_is_told_from_a_removed_wrapper_inside_it(browser):
+    # Controls sit in id'd wrappers inside each card: losing the card moves to the next card, not to a
+    # sibling wrapper; losing only the wrapper stays on the card. Neither finds the same key elsewhere.
+    def region(rows, bare=(), empty=()):
+        cards = ''.join(
+            f'<article class="card" id="card-{n}">' + ('' if n in bare else
+            f'<div id="change-{n}">' + ('' if n in empty else
+            f'<button class="compact" data-focus-key="change">Change {n}</button>') + '</div>')
+            + f'<div id="keep-{n}">Keep</div></article>' for n in rows)
+        return (f'<div id="box" data-v="{len(rows)}-{len(bare)}-{len(empty)}" hx-get="/box" hx-trigger="refresh" '
+                f'hx-target="this" hx-swap="outerHTML">{cards}</div>')
+    routes = {}
+    page = page_for(browser, region([1, 2, 3]), routes=routes)
+
+    def swap(rows, bare=(), empty=()):
+        routes['/box'] = {'content_type': 'text/html', 'body': region(rows, bare, empty)}
+        page.evaluate("htmx.trigger('#box', 'refresh')")
+        page.wait_for_selector(f'#box[data-v="{len(rows)}-{len(bare)}-{len(empty)}"]')
+
+    try:
+        page.focus('#change-1 button')
+        swap([2, 3])
+        assert focused(page) == 'card-2'
+        page.focus('#change-3 button')
+        swap([2, 3], empty=[3])
+        assert focused(page) == 'card-3'  # not the emptied wrapper, which would show no focus ring
+        page.focus('#change-2 button')
+        swap([2, 3], bare=[2])
+        assert focused(page) == 'keep-2'  # what was beside it, still inside the same card
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize('instead', [
+    '',
+    '<span>Recorded</span>',
+    '<button class="compact" data-focus-key="record" disabled>Recorded</button>',
+    '<input type="hidden" name="action" value="record">',
+    '<details class="dropdown"><summary>Done</summary><button data-focus-key="record">Undo</button></details>',
+    '<button class="compact" name="action" value="delete">Delete</button>',
+    # htmx keeps the old class on a same-id replacement until it settles.
+    '<button class="compact gone" id="record">Recorded</button>',
+], ids=['gone', 'text', 'disabled', 'hidden-field', 'closed-menu', 'same-name-other-action', 'hidden-by-class'])
+def test_a_control_that_vanishes_from_a_row_that_stays_hands_focus_to_the_row(browser, instead):
+    def region(version, control):
+        rows = ''.join(f'<article class="card" id="row-{n}"><button class="compact">Edit {n}</button>'
+                       f'{control if n == 2 else ""}</article>' for n in (1, 2, 3))
+        return (f'<div id="box" data-v="{version}" hx-get="/box" hx-trigger="refresh" hx-target="this" '
+                f'hx-swap="outerHTML"><style>.gone {{ display: none }}</style>{rows}</div>')
+    record = '<button class="compact" id="record" data-focus-key="record" name="action" value="record">Record</button>'
+    page = page_for(browser, region(1, record),
+                    routes={'/box': {'content_type': 'text/html', 'body': region(2, instead)}})
+    try:
+        page.evaluate("window.clicks = 0; document.addEventListener('click', () => clicks++)")
+        page.focus('#row-2 [data-focus-key=record]')
+        page.evaluate("htmx.trigger('#box', 'refresh')")
+        page.wait_for_selector('#box[data-v="2"]')
+        page.wait_for_function("!document.querySelector('.htmx-settling')")
+        assert focused(page) == 'row-2'  # the row itself, not the first control of the refreshed region
+        page.keyboard.press('Enter')
+        assert page.evaluate('window.clicks') == 0
+        page.keyboard.press('Tab')
+        assert focused(page) == 'Edit 2'
     finally:
         page.close()
 
@@ -1076,5 +1233,132 @@ def test_carousel_and_lightbox_lint_clean(browser, width):
         assert_clean(page, coarse=width <= 600, label=f'{width}px carousel')
         page.click('.carousel-slide >> nth=0 >> a')
         assert_clean(page, coarse=width <= 600, label=f'{width}px lightbox')
+    finally:
+        page.close()
+
+
+FIELDS = ('<input id="name" value="v"><textarea id="note">n</textarea><input type="checkbox" id="box">'
+          '<input type="range" id="range"><input type="color" id="color">'
+          '<select id="pick"><option>a</option><option>b</option></select>'
+          '<select id="placeholder"><option disabled>Choose</option><option>a</option><option>b</option></select>'
+          '<select id="grouped"><optgroup disabled label="Old"><option>x</option></optgroup><option>a</option></select>'
+          '<select id="two"><option selected>a</option><option selected>b</option><option>c</option></select>'
+          '<select id="closed"><option disabled>Nothing</option></select>')
+
+
+def test_unsaved_input_is_false_on_an_untouched_page(browser):
+    page = page_for(browser, FIELDS)
+    try:
+        page.wait_for_load_state('load')
+        assert page.evaluate('ui.unsavedInput()') is False
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize('change', [
+    "document.getElementById('name').value = 'typed'",
+    "note.value = 'typed'",
+    "box.checked = true",
+    "range.value = '10'",
+    "color.value = '#112233'",
+    "pick.selectedIndex = 1",
+    "placeholder.selectedIndex = 2",
+    "two.selectedIndex = 0",
+])
+def test_unsaved_input_sees_a_changed_field(browser, change):
+    page = page_for(browser, FIELDS)
+    try:
+        page.wait_for_load_state('load')
+        page.evaluate(change)
+        assert page.evaluate('ui.unsavedInput()') is True
+    finally:
+        page.close()
+
+
+LONG_TOAST = """(length) => {
+    window.tapped = [];
+    ui.notify('A note was not saved. You entered ' + 'word '.repeat(length / 5) + 'end.', {error: true, sticky: true,
+        actions: [{label: 'Keep mine', onClick: () => tapped.push('keep')},
+                  {label: 'Discard', secondary: true, onClick: () => tapped.push('discard')}]});
+}"""
+
+# True when every button of the toast is inside the viewport (above `bottom`) and is what a tap there reaches.
+REACHABLE = """(bottom) => [...document.querySelectorAll('.toast button')].every((button) => {
+    const box = button.getBoundingClientRect();
+    return box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= bottom
+        && document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === button;
+})"""
+
+
+@pytest.mark.parametrize('width, height', [(320, 568), (320, 256), (375, 700), (1280, 700)])
+def test_a_long_toast_scrolls_inside_itself_with_its_buttons_on_screen(browser, width, height):
+    page = page_for(browser, '<h1>Title</h1>', width=width)
+    try:
+        page.set_viewport_size({'width': width, 'height': height})
+        page.evaluate(LONG_TOAST, 5000)
+        page.wait_for_timeout(250)  # the toast rises into place
+        toast_box = page.locator('.toast').bounding_box()
+        assert toast_box['y'] >= 0 and toast_box['y'] + toast_box['height'] <= height
+        assert page.evaluate(REACHABLE, height)
+        text = page.locator('.toast-text')
+        assert text.evaluate('el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth')
+        assert text.bounding_box()['width'] >= 144  # 9rem: never a sliver beside the buttons
+        text.hover()
+        page.mouse.wheel(0, 100000)
+        page.wait_for_function("(el => el.scrollTop + el.clientHeight >= el.scrollHeight - 1)(document.querySelector('.toast-text'))")
+        assert page.evaluate('scrollY') == 0  # the page behind stays put
+        page.get_by_role('button', name='Keep mine').click()
+        assert page.evaluate('tapped') == ['keep']
+    finally:
+        page.close()
+
+
+def test_a_long_toast_keeps_its_buttons_above_the_on_screen_keyboard(browser):
+    page = page_for(browser, '<h1>Title</h1>', width=320)
+    try:
+        page.evaluate(LONG_TOAST, 5000)
+        page.evaluate('''() => {
+            Object.defineProperty(visualViewport, 'height', { get: () => innerHeight - 350, configurable: true });
+            visualViewport.dispatchEvent(new Event('resize'));
+        }''')
+        page.wait_for_timeout(250)
+        assert page.locator('.toast').bounding_box()['y'] >= 0
+        assert page.evaluate(REACHABLE, 350)
+    finally:
+        page.close()
+
+
+def test_a_short_toast_keeps_its_button_beside_the_text(browser):
+    page = page_for(browser, '<h1>Title</h1>', width=320)
+    try:
+        page.evaluate("ui.notify('Skipped.', {undo: '/undo'})")
+        text, button = page.locator('.toast-text').bounding_box(), page.get_by_role('button', name='Undo').bounding_box()
+        assert button['y'] < text['y'] + text['height'] and button['x'] > text['x']
+    finally:
+        page.close()
+
+
+def test_a_stack_of_toasts_taller_than_the_screen_shows_the_newest_and_scrolls_to_the_rest(browser):
+    page = page_for(browser, '<h1>Title</h1>', width=320)
+    try:
+        page.set_viewport_size({'width': 320, 'height': 256})
+        page.evaluate('''() => {
+            window.tapped = [];
+            for (const n of [1, 2, 3]) {
+                ui.notify(`${n} ` + 'word '.repeat(1000), {error: true, actions: [{label: `Act ${n}`, onClick: () => tapped.push(n)}]});
+            }
+        }''')
+        page.wait_for_timeout(250)
+        newest = page.get_by_role('button', name='Act 3').bounding_box()
+        assert newest['y'] >= 0 and newest['y'] + newest['height'] <= 256
+        page.mouse.move(newest['x'] + newest['width'] / 2, newest['y'] + newest['height'] / 2)
+        page.mouse.wheel(0, -100000)
+        page.wait_for_function("document.getElementById('request-feedback').scrollTop === 0")
+        page.mouse.wheel(0, 0)
+        page.wait_for_timeout(250)
+        oldest = page.locator('.toast').first.bounding_box()
+        assert oldest['y'] >= 0
+        page.get_by_role('button', name='Act 1').click()
+        assert page.evaluate('tapped') == [1] and page.evaluate('scrollY') == 0
     finally:
         page.close()

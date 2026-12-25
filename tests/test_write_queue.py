@@ -23,16 +23,21 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
 document.addEventListener("DOMContentLoaded", () => {
   window.synced = [];
   window.refreshed = 0;
-  const legacy = new URLSearchParams(location.search).has("legacy") ? [{
+  const options = new URLSearchParams(location.search);
+  const legacy = options.has("legacy") ? [{
     database: "old-outbox", queue: "writes", parked: "failed",
-    convert: (record, {parked}) => ({kind: "set", label: record.label, data: {amount: record.amount},
-      ...(parked ? {error: record.error} : {})}),
+    convert: (record, {parked}) => {
+      window.beforeConvert?.(record);
+      return {kind: "set", label: record.label, data: {amount: record.amount},
+        ...(record.queuedAt ? {queued_at: record.queuedAt} : {}), ...(parked ? {error: record.error} : {})};
+    },
   }] : [];
   window.queue = writeQueue.create({
     name: "test",
     legacy,
     statusNote: "Totals don't include them.",
     kinds: {set: {
+      replaces: options.has("replaces"),
       url: "/api/set",
       body: (e) => ({name: e.key, amount: e.data.amount, seen: e.seen}),
       value: (e) => e.data.amount,
@@ -474,6 +479,82 @@ def test_flush_reports_whether_anything_is_still_waiting(context, page):
     assert page.evaluate("() => window.queue.flush()") is True
 
 
+def test_flush_after_a_login_elsewhere_sends_what_waits(page, site):
+    site.script = [(401, {})]
+    assert add(page, 5)["status"] == "queued"
+    assert page.evaluate("() => window.queue.flush()") is True
+    assert site.amounts() == [5, 5]
+
+
+def test_flush_during_a_send_that_finds_the_login_expired_tries_again(page, site):
+    """The user logged in elsewhere while the request was out: its 401 must not undo the flush."""
+    site.hold = Event()
+    site.script = [(401, {})]
+    page.evaluate("() => { window.queue.add({kind: 'set', key: 'a', data: {amount: 5}, seen: [1]}); }")
+    wait_until(lambda: site.amounts() == [5])
+    page.evaluate("() => { window.flushing = window.queue.flush(); }")
+    page.wait_for_timeout(200)
+    site.hold.set()
+    assert page.evaluate("window.flushing") is True
+    assert site.amounts() == [5, 5]
+    expect(toast(page)).to_have_count(0)
+
+
+def mark_and_count_show_now(page, row_text):
+    """Once the row is redrawn, one look without waiting: a restarted delay would still be hiding both."""
+    expect(page.locator("#rows > div")).to_contain_text(row_text)
+    assert page.locator(".queued-mark").is_visible()
+    assert page.locator("#queue-status").is_visible()
+
+
+@pytest.mark.parametrize("stored_by", ["this release", "0.12.0"])
+def test_replacing_a_waiting_write_keeps_its_mark_and_count(context, page, stored_by):
+    context.set_offline(True)
+    add(page, 5)
+    expect(page.locator(".queued-mark")).to_be_visible()
+    if stored_by == "0.12.0":
+        page.evaluate("""() => new Promise((resolve) => {
+            const open = indexedDB.open('test-queue');
+            open.onsuccess = () => {
+                const tx = open.result.transaction('entries', 'readwrite');
+                tx.objectStore('entries').getAll().onsuccess = (event) => {
+                    const {waiting_since, ...entry} = event.target.result[0];
+                    tx.objectStore('entries').put(entry);
+                };
+                tx.oncomplete = () => { open.result.close(); resolve(); };
+            };
+        })""")
+    [first] = entries(page)
+    add(page, 6)
+    mark_and_count_show_now(page, "a 6")
+    [second] = entries(page)
+    assert second["waiting_since"] == first["queued_at"] < second["queued_at"]
+
+
+def test_what_an_undo_leaves_keeps_the_mark_and_count(context, page):
+    context.set_offline(True)
+    add(page, 9, data={"amount": 9, "keep": 5})
+    expect(page.locator(".queued-mark")).to_be_visible()
+    page.get_by_role("button", name="Remove queued change: Row a").click()
+    mark_and_count_show_now(page, "a 5")
+
+
+def test_a_retried_write_starts_its_delay_again(context, page, site):
+    site.script = [(422, {"ok": False, "error": "No."})]
+    context.set_offline(True)
+    add(page, 5)
+    [first] = entries(page)
+    reconnect(context, page)
+    expect(toast(page)).to_contain_text("No.")
+    context.set_offline(True)
+    page.get_by_role("button", name="Retry").click()
+    wait_until(lambda: entries(page))
+    [retried] = entries(page)
+    assert retried["waiting_since"] > first["queued_at"]
+    # Still the write the user made then: an app may send that instant.
+    assert (retried["queued_at"], retried["queued_on"]) == (first["queued_at"], first["queued_on"])
+
+
 def test_two_tabs_send_an_entry_once(context, page, site):
     other = open_page(context, site)
     context.set_offline(True)
@@ -527,3 +608,307 @@ def test_an_old_store_is_imported_once_with_nothing_lost(context, site):
     assert site.amounts() == [1, 2]
     assert [p["id"] for p in parked(page)] == ["old-refused"]
     assert "old-outbox" not in page.evaluate("async () => (await indexedDB.databases()).map((d) => d.name)")
+
+
+# Keys in another order than the times, as random ids are: an app's old store may hold ISO strings or numbers.
+OLD_TIMED_DATA = """() => new Promise((resolve) => {
+    const open = indexedDB.open('old-outbox', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('writes', {keyPath: 'id'});
+    open.onsuccess = () => {
+        const tx = open.result.transaction('writes', 'readwrite');
+        const put = (id, amount, queuedAt) => tx.objectStore('writes').put({id, amount, queuedAt, label: id});
+        put('old-a-newest', 3, '2026-01-03T00:00:00.000Z');
+        put('old-b-oldest', 1, '2026-01-01T00:00:00.000Z');
+        put('old-c-middle', 2, String(Date.parse('2026-01-02T00:00:00Z')));
+        tx.oncomplete = () => { open.result.close(); resolve(); };
+    };
+})"""
+
+
+def test_old_entries_are_imported_by_their_times_whether_numbers_or_iso_strings(context, site):
+    seed = context.new_page()
+    seed.goto(f"{site.url}/static/css/foundation.css")
+    seed.evaluate(OLD_TIMED_DATA)
+    site.script = [(503, {})]  # keeps all three waiting
+    page = open_page(context, site, "?legacy")
+    wait_until(lambda: site.amounts() == [1])
+    waiting = entries(page)
+    assert [e["data"]["amount"] for e in waiting] == [1, 2, 3]
+    assert [e["queued_at"] for e in waiting] == [1767225600000, 1767312000000, 1767398400000]
+    expect(page.locator("#queue-status")).to_contain_text("3 changes are waiting to sync.")
+    assert page.evaluate("() => window.queue.flush()") is True
+    assert site.amounts() == [1, 1, 2, 3]
+
+
+# --- add().stored --------------------------------------------------------------------------------
+
+START = """(amount) => {
+    window.answered = false;
+    window.adding = window.queue.add({kind: 'set', key: 'a', data: {amount}, label: 'Row a', seen: [1]});
+    window.adding.then(() => { window.answered = true; });
+    return window.adding.stored;
+}"""
+
+
+def test_add_says_it_is_stored_while_the_send_is_still_out(page, site):
+    site.hold = Event()
+    assert page.evaluate(START, 5) is True
+    assert [e["data"]["amount"] for e in entries(page)] == [5]
+    assert page.evaluate("window.answered") is False
+    site.hold.set()
+    assert page.evaluate("async () => (await window.adding).status") == "sent"
+
+
+def test_a_page_may_leave_as_soon_as_the_write_is_stored(page, site):
+    site.hold = Event()
+    assert page.evaluate(START, 5) is True
+    page.goto(f"{site.url}/?next")
+    page.wait_for_function("() => window.queue")
+    site.hold.set()
+    wait_until(lambda: not entries(page))
+    assert set(site.amounts()) == {5}
+    assert len({payload["client_id"] for payload in site.received}) == 1
+
+
+def test_add_says_when_the_device_could_not_store_the_write(page, site):
+    page.evaluate("() => { IDBObjectStore.prototype.put = () => { throw new DOMException('full', 'QuotaExceededError'); }; }")
+    assert page.evaluate(START, 5) is False
+    assert page.evaluate("async () => (await window.adding).status") == "failed"
+    expect(toast(page)).to_contain_text("Could not save this on your device.")
+    assert site.received == []
+
+
+# --- kinds that replace the whole record ---------------------------------------------------------
+
+NO = (422, {"ok": False, "error": "No."})
+
+
+def test_a_replacing_write_takes_the_parked_one_and_its_toast_with_it(context, site):
+    page = open_page(context, site, "?replaces")
+    site.script = [NO]
+    add(page, 5)
+    expect(toast(page)).to_contain_text("Row a was not saved.")
+    assert add(page, 6)["status"] == "sent"
+    expect(toast(page)).to_have_count(0)
+    assert parked(page) == []
+    assert site.amounts() == [5, 6]
+
+
+def test_a_replacing_write_leaves_the_parked_writes_of_other_keys(context, site):
+    page = open_page(context, site, "?replaces")
+    site.script = [NO, NO]
+    add(page, 5)
+    add(page, 6, key="b")
+    expect(toast(page)).to_contain_text("1 of 2. Row a was not saved.")
+    context.set_offline(True)
+    add(page, 7)
+    expect(toast(page)).to_have_text("Row b was not saved. You entered $6. No.RetryDiscard×")
+    assert [p["key"] for p in parked(page)] == ["b"]
+
+
+def test_what_a_replacing_write_removed_stays_removed_after_a_reload(context, site):
+    page = open_page(context, site, "?replaces")
+    site.script = [NO, (503, {}), (503, {}), (503, {})]
+    add(page, 5)
+    expect(toast(page)).to_contain_text("No.")
+    assert add(page, 6)["status"] == "queued"
+    page.reload()
+    page.wait_for_function("() => window.queue")
+    page.wait_for_timeout(500)
+    assert parked(page) == []
+    assert [e["data"]["amount"] for e in entries(page)] == [6]
+    expect(toast(page)).to_have_count(0)
+
+
+# --- legacy import and records replaced in place -------------------------------------------------
+
+OLD_ONE = """(records) => new Promise((resolve) => {
+    const open = indexedDB.open('old-outbox', 1);
+    open.onupgradeneeded = () => {
+        open.result.createObjectStore('writes', {keyPath: 'id'});
+        open.result.createObjectStore('failed', {keyPath: 'id'});
+    };
+    open.onsuccess = () => {
+        const tx = open.result.transaction(['writes', 'failed'], 'readwrite');
+        for (const [store, record] of records) tx.objectStore(store).put(record);
+        tx.oncomplete = () => { open.result.close(); resolve(); };
+    };
+})"""
+
+# Puts records straight into the queue's own database, as an earlier load left them.
+ALREADY_THERE = """(records) => new Promise((resolve) => {
+    const open = indexedDB.open('test-queue', 1);
+    open.onupgradeneeded = () => {
+        open.result.createObjectStore('entries', {keyPath: 'key'});
+        open.result.createObjectStore('parked', {keyPath: 'id'});
+    };
+    open.onsuccess = () => {
+        const tx = open.result.transaction(['entries', 'parked'], 'readwrite');
+        for (const [store, record] of records) {
+            tx.objectStore(store).put({kind: 'set', seen: [], label: 'Kept', error: 'Refused since.', retry: true,
+                queued_on: '2026-01-01', seq: 1, claimed: false, attempted: false, ...record});
+        }
+        tx.oncomplete = () => { open.result.close(); resolve(); };
+    };
+})"""
+
+OLD_LEFT = """() => new Promise((resolve) => {
+    const open = indexedDB.open('old-outbox');
+    open.onsuccess = async () => {
+        const names = [...open.result.objectStoreNames];
+        const counts = await Promise.all(names.map((name) => new Promise((done) => {
+            const read = open.result.transaction(name).objectStore(name).count();
+            read.onsuccess = () => done(read.result);
+        })));
+        open.result.close();
+        resolve(counts.reduce((sum, count) => sum + count, 0));
+    };
+})"""
+
+
+GONE = "async () => (await indexedDB.databases()).every((d) => d.name !== 'old-outbox')"
+
+
+def old(amount, queued_at=None, store="writes", id="old-x"):
+    record = {"id": id, "amount": amount, "label": "Old"}
+    if queued_at:
+        record["queuedAt"] = queued_at
+    if store == "failed":
+        record["error"] = "Refused then."
+    return [store, record]
+
+
+def kept(amount, queued_at, store="entries", id="new-id"):
+    return [store, {"id": id, "key": "set:old-x", "data": {"amount": amount}, "queued_at": queued_at}]
+
+
+def seeded(context, site, records, already=()):
+    """A page on the same origin that has written the old store (and the queue's own) and holds the import lock."""
+    seed = context.new_page()
+    seed.goto(f"{site.url}/static/css/foundation.css")
+    seed.evaluate(OLD_ONE, records)
+    if already:
+        seed.evaluate(ALREADY_THERE, list(already))
+    seed.evaluate("() => { navigator.locks.request('write-queue:test', () => new Promise((r) => { window.release = r; })); }")
+    return seed
+
+
+LONG_AGO = "2000-01-01T00:00:00.000Z"
+FAR_OFF = "2100-01-01T00:00:00.000Z"
+
+
+@pytest.mark.parametrize("queued_at, sent", [(LONG_AGO, 9), (None, 9), (FAR_OFF, 1)])
+def test_an_import_does_not_overwrite_a_later_write_made_while_it_waited(context, site, queued_at, sent):
+    seed = seeded(context, site, [old(1, queued_at)])
+    page = open_page(context, site, "?legacy")
+    page.evaluate("""() => {
+        window.adding = window.queue.add({kind: 'set', key: 'set:old-x', data: {amount: 9}, label: 'Mine'});
+        return window.adding.stored;
+    }""")
+    seed.evaluate("release()")
+    wait_until(lambda: site.received and not entries(page))
+    assert site.amounts() == [sent]
+    assert seed.evaluate(OLD_LEFT) == 0
+
+
+def test_an_import_with_the_same_time_writes_again(context, site):
+    seed = seeded(context, site, [old(1)], [kept(9, 0)])
+    page = open_page(context, site, "?legacy")
+    seed.evaluate("release()")
+    wait_until(lambda: site.received and not entries(page))
+    assert site.amounts() == [1]
+
+
+def test_an_import_does_not_overwrite_a_later_parked_record(context, site):
+    seed = seeded(context, site, [old(1, LONG_AGO, "failed")], [kept(9, 4102444800000, "parked", id="old-x")])
+    page = open_page(context, site, "?legacy")
+    seed.evaluate("release()")
+    expect(toast(page)).to_contain_text("Kept was not saved. You entered $9. Refused since.")
+    assert [p["data"]["amount"] for p in parked(page)] == [9]
+    assert seed.evaluate(OLD_LEFT) == 0
+
+
+@pytest.mark.parametrize("store", ["entries", "parked"])
+def test_an_old_parked_record_is_dropped_when_a_later_replacing_entry_holds_its_key(context, site, store):
+    seed = seeded(context, site, [old(1, LONG_AGO, "failed")], [kept(9, 4102444800000, store)])
+    site.script = [(503, {})]
+    page = open_page(context, site, "?legacy&replaces")
+    seed.evaluate("release()")
+    wait_until(lambda: page.evaluate(GONE))
+    assert [p["data"]["amount"] for p in parked(page)] == ([9] if store == "parked" else [])
+
+
+def test_an_old_waiting_record_is_dropped_when_a_later_replacing_entry_was_parked(context, site):
+    seed = seeded(context, site, [old(1, LONG_AGO)], [kept(9, 4102444800000, "parked")])
+    page = open_page(context, site, "?legacy&replaces")
+    seed.evaluate("release()")
+    expect(toast(page)).to_contain_text("Refused since.")
+    expect(page.get_by_role("button", name="Retry")).to_have_count(1)
+    assert entries(page) == [] and site.received == []
+
+
+def test_a_later_imported_replacing_entry_takes_the_earlier_parked_one(context, site):
+    seed = seeded(context, site, [old(2, FAR_OFF)], [kept(9, 1, "parked")])
+    page = open_page(context, site, "?legacy&replaces")
+    seed.evaluate("release()")
+    wait_until(lambda: site.received and not entries(page))
+    assert site.amounts() == [2]
+    assert parked(page) == []
+    expect(toast(page)).to_have_count(0)
+
+
+# A second connection, open before the import runs: what it writes from `convert` commits before the delete.
+OLD_TAB = """(newer) => new Promise((resolve) => {
+    const open = indexedDB.open('old-outbox');
+    open.onsuccess = () => {
+        const other = open.result;
+        other.onversionchange = () => other.close();
+        let saved = false;
+        window.beforeConvert = (record) => {
+            record.label = 'Changed by convert';  // must not look like a newer record
+            if (saved || !newer) return;
+            saved = true;
+            other.transaction('writes', 'readwrite').objectStore('writes').put(newer);
+        };
+        resolve();
+    };
+})"""
+
+
+@pytest.mark.parametrize("newer, sent", [(old(2, "2001-01-01T00:00:00.000Z")[1], 2), (old(2)[1], 2), (None, 1)])
+def test_only_the_old_record_that_was_read_is_deleted(context, site, newer, sent):
+    seed = seeded(context, site, [old(1, None if newer and "queuedAt" not in newer else LONG_AGO)])
+    page = open_page(context, site, "?legacy")
+    page.evaluate(OLD_TAB, newer)
+    seed.evaluate("release()")
+    wait_until(lambda: site.received and not entries(page))
+    assert site.amounts() == [sent]
+    wait_until(lambda: page.evaluate(GONE))
+
+
+def test_a_replacing_write_closes_the_toast_in_other_tabs_too(context, site):
+    page = open_page(context, site, "?replaces")
+    site.script = [NO]
+    add(page, 5)
+    expect(toast(page)).to_contain_text("No.")
+    other = open_page(context, site, "?replaces")
+    expect(toast(other)).to_contain_text("No.")
+    context.set_offline(True)
+    add(page, 6)
+    expect(toast(other)).to_have_count(0)
+
+
+@pytest.mark.parametrize("way", ["add", "import"])
+def test_an_overtaken_parked_record_is_imported_without_retry(context, site, way):
+    """A later write under its key waits: once that one is sent, Retry must not put the old value over it."""
+    records = [old(1, LONG_AGO, "failed")] + ([old(2, FAR_OFF)] if way == "import" else [])
+    seed = seeded(context, site, records)
+    page = open_page(context, site, "?legacy")
+    if way == "add":
+        page.evaluate("""() => window.queue.add(
+            {kind: 'set', key: 'set:old-x', data: {amount: 2}, label: 'Mine'}).stored""")
+    seed.evaluate("release()")
+    wait_until(lambda: site.amounts() == [2] and not entries(page))
+    page.reload()
+    expect(toast(page)).to_contain_text("Refused then.")
+    expect(page.get_by_role("button", name="Retry")).to_have_count(0)

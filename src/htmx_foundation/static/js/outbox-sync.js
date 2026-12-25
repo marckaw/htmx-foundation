@@ -5,6 +5,8 @@
 //   write committed after the pass read its queue is not overlooked.
 // - Load, natural `online` and foregrounding request a pass and lift a login
 //   pause; committed writes and timer ticks request one without lifting it.
+//   A pass already out when the pause is lifted does not set it again: its
+//   "login" may date from before, so another pass runs and decides.
 // - While entries remain, a visible page retries after 5, 10, 20, then 30 s
 //   (capped), including while navigator.onLine is false, so a missed `online`
 //   callback cannot strand the queue. Hidden pages stop the timer; an empty
@@ -65,6 +67,7 @@
     let delay = FIRST_DELAY;
     let loginPaused = false;
     let loginNoticeShown = false;
+    let resumed = false; // the pause was lifted while the running flush was out
     let lastPending = null;
     let hiddenAsked = false; // a request({hidden: true}) no pass has taken yet
     let forced = false; // the running pass is one
@@ -104,11 +107,12 @@
       try {
         do {
           requested = false;
+          resumed = false;
           const runnable = !blocked();
           forced = hiddenAsked;
           hiddenAsked = false;
           if (navigator.onLine && runnable) {
-            if ((await flush(pass)) === "login") pauseForLogin();
+            if ((await flush(pass)) === "login" && !resumed) pauseForLogin();
           }
           lastPending = await pending();
         } while (requested && !blocked());
@@ -144,6 +148,7 @@
     function request({ resume = false, hidden = false } = {}) {
       if (resume) {
         loginPaused = false;
+        resumed = true;
         delay = FIRST_DELAY;
       }
       requested = true;

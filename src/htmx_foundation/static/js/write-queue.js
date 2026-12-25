@@ -36,6 +36,13 @@
 
   const bySeq = (a, b) => a.seq - b.seq;
 
+  // When a write under the entry's key began to wait: what the delay before its "queued" mark counts from. An
+  // entry stored without `waiting_since` has only its own time.
+  const waitingSince = (entry) => entry.waiting_since ?? entry.queued_at;
+
+  // An old store's time, a number or an ISO string, as milliseconds; 0 when there is none.
+  const millis = (time) => new Date(Number(time) || time || 0).getTime() || 0;
+
   const request = (req) => new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -46,7 +53,7 @@
     const mark = document.createElement("span");
     mark.className = "queued-mark";
     mark.dataset.queueEntry = entry.id;
-    mark.hidden = Date.now() - entry.queued_at < SHOW_AFTER;
+    mark.hidden = Date.now() - waitingSince(entry) < SHOW_AFTER;
     const word = document.createElement("span");
     word.className = "badge badge--warning";
     word.textContent = "queued";
@@ -161,37 +168,81 @@
       });
     }
 
+    // Stores an imported entry unless a later one is in its place. For a kind that `replaces`, a later entry under
+    // the key, waiting or parked, counts as in its place, and earlier parked ones go. Other kinds keep a parked one
+    // that a later waiting write has overtaken, without Retry, as `add` does.
+    function importEntry(entry, isParked) {
+      return transact("readwrite", (entries, parked) => {
+        entries.get(entry.key).onsuccess = (queued) => {
+          parked.getAll().onsuccess = (stored) => {
+            const replaces = kinds[entry.kind]?.replaces;
+            const sameKey = stored.target.result.filter((record) => record.key === entry.key);
+            const inPlace = isParked ? stored.target.result.find((record) => record.id === entry.id) : queued.target.result;
+            const rivals = replaces ? [queued.target.result, ...sameKey] : [inPlace];
+            if (rivals.some((record) => record?.queued_at > entry.queued_at)) return;
+            if (!isParked) {
+              for (const record of sameKey) {
+                if (!(record.queued_at < entry.queued_at)) continue;
+                if (replaces) parked.delete(record.id);
+                else parked.put({ ...record, superseded: true });
+              }
+              entries.put(entry);
+            } else if (queued.target.result?.queued_at > entry.queued_at) parked.put({ ...entry, superseded: true });
+            else parked.put(entry);
+          };
+        };
+      });
+    }
+
+    // Deletes the old record while it still reads as `read`. Resolves with what an old tab has saved there since.
+    function deleteUnchanged(db, store, key, read) {
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(store, "readwrite");
+        const old = tx.objectStore(store);
+        let newer;
+        old.get(key).onsuccess = (event) => {
+          const record = event.target.result;
+          if (record === undefined) return;
+          if (JSON.stringify(record) === read) old.delete(key);
+          else newer = record;
+        };
+        tx.oncomplete = () => resolve(newer);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
+      });
+    }
+
     async function importStore(db, store, isParked, convert) {
       if (!store || !db.objectStoreNames.contains(store)) return;
       const read = db.transaction(store).objectStore(store);
       const [keys, records] = await Promise.all([request(read.getAllKeys()), request(read.getAll())]);
-      const age = (r) => r.seq ?? r.queuedAt ?? (Date.parse(r.queued_at) || 0);
+      const age = (r) => r.seq ?? millis(r.queuedAt ?? r.queued_at);
       const rows = records.map((record, i) => ({ record, key: keys[i] })).sort((a, b) => age(a.record) - age(b.record));
-      for (const [index, { record, key }] of rows.entries()) {
-        let converted;
-        try {
-          converted = convert(record, { parked: isParked });
-        } catch (error) {
-          console.error(`${name} queue: could not convert an old entry; it stays where it was`, error);
-          continue;
+      for (const [index, { record: first, key }] of rows.entries()) {
+        let record = first;
+        while (record !== undefined) {
+          const asRead = JSON.stringify(record); // before `convert`, which may change the object it is given
+          let converted;
+          try {
+            converted = convert(record, { parked: isParked });
+          } catch (error) {
+            console.error(`${name} queue: could not convert an old entry; it stays where it was`, error);
+            break;
+          }
+          if (converted) {
+            const id = String(converted.id ?? record.id);
+            // Numbered below every new entry: whatever was already waiting goes first.
+            const entry = {
+              seen: [], label: "", queued_on: localDay(),
+              ...(isParked ? { error: "The server refused it.", retry: true } : {}), ...converted,
+              queued_at: millis(converted.queued_at), // the marks do arithmetic on it
+              id, key: `${converted.kind}:${id}`, seq: index - 1e9 - (isParked ? 1e9 : 0), claimed: false, attempted: true,
+            };
+            await importEntry(entry, isParked);
+          }
+          // Only after the new store has committed: a page killed between the two imports it again under the same id.
+          record = await deleteUnchanged(db, store, key, asRead);
         }
-        if (converted) {
-          const id = String(converted.id ?? record.id);
-          // Numbered below every new entry: whatever was already waiting goes first.
-          const entry = {
-            seen: [], label: "", queued_at: 0, queued_on: localDay(),
-            ...(isParked ? { error: "The server refused it.", retry: true } : {}), ...converted,
-            id, key: `${converted.kind}:${id}`, seq: index - 1e9 - (isParked ? 1e9 : 0), claimed: false, attempted: true,
-          };
-          await transact("readwrite", (entries, parked) => { (isParked ? parked : entries).put(entry); });
-        }
-        // Only after the new store has committed: a page killed between the two imports it again under the same id.
-        await new Promise((resolve, reject) => {
-          const tx = db.transaction(store, "readwrite");
-          tx.objectStore(store).delete(key);
-          tx.oncomplete = resolve;
-          tx.onerror = () => reject(tx.error);
-        });
       }
     }
 
@@ -224,7 +275,7 @@
       const line = document.getElementById("queue-status");
       if (!line) return;
       const count = entries.length;
-      if (!entries.some((entry) => Date.now() - entry.queued_at >= SHOW_AFTER)) {
+      if (!entries.some((entry) => Date.now() - waitingSince(entry) >= SHOW_AFTER)) {
         line.hidden = true;
         line.textContent = "";
         return;
@@ -239,7 +290,7 @@
     // Repaints once the youngest entry has waited long enough to be shown.
     function scheduleShow(entries) {
       clearTimeout(showTimer);
-      const waits = entries.map((entry) => entry.queued_at + SHOW_AFTER - Date.now()).filter((wait) => wait > 0);
+      const waits = entries.map((entry) => waitingSince(entry) + SHOW_AFTER - Date.now()).filter((wait) => wait > 0);
       if (waits.length) showTimer = setTimeout(repaint, Math.min(...waits));
     }
 
@@ -382,8 +433,12 @@
       if (parkedAny) await showParked();
     }
 
-    // Another tab sent or parked entries, some of them perhaps this tab's own.
+    // Another tab sent or parked entries, some of them perhaps this tab's own, or removed a parked one.
     tabs.onmessage = async ({ data }) => {
+      if (data.dropped) {
+        if (parkedToast?.isConnected) showParked(); // not one the user has closed
+        return;
+      }
       if (!data.done) {
         acknowledged.set(data.key, data.value);
         return;
@@ -427,8 +482,9 @@
             if (queued.target.result) return;
             const { error, code, current, retry, ...entry } = record;
             if (keepMine) entry.seen = [current];
+            // It was not waiting while parked, so its delay starts again.
             withNextSeq(entries, parked, (seq) => {
-              entries.put({ ...entry, seq, queued_at: Date.now(), claimed: false, attempted: false });
+              entries.put({ ...entry, seq, waiting_since: Date.now(), claimed: false, attempted: false });
             });
           };
         };
@@ -476,21 +532,29 @@
 
     // --- the app's calls -------------------------------------------------------------------------
 
-    // Stores the write, replacing any waiting one under its key, then tries to send it.
-    async function add({ kind, key, data = {}, seen = [], label = "", urgent = false, form = null }) {
+    // Stores the write, replacing any waiting one under its key, then tries to send it. The promise it returns has
+    // `stored`, which settles as soon as the device holds the write (or cannot).
+    function add({ kind, key, data = {}, seen = [], label = "", urgent = false, form = null }) {
       const id = uuid();
       const entry = { id, kind, key, data, seen, label, queued_at: Date.now(), queued_on: localDay() };
       if (form) forms.set(id, form);
+      let dropped = false; // this write took a parked one with it
       const write = transact("readwrite", (entries, parked) => {
         withNextSeq(entries, parked, (seq, queued, refusals) => {
           const old = queued.find((record) => record.key === key);
+          entry.waiting_since = waitingSince(old ?? entry); // a replaced write's mark must not blink
           if (old) entry.seen = handedOn(old);
           else {
             const value = acknowledged.get(key);
             if (value !== undefined) entry.seen = [...new Set([...seen, value])];
           }
           for (const record of refusals) {
-            if (record.key === key) parked.put({ ...record, superseded: true });
+            if (record.key !== key) continue;
+            if (!kinds[kind]?.replaces) parked.put({ ...record, superseded: true });
+            else {
+              parked.delete(record.id);
+              dropped = true;
+            }
           }
           entries.put({ ...entry, seq, claimed: false, attempted: false });
         });
@@ -501,24 +565,34 @@
       });
       writes.add(stored);
       stored.then(() => writes.delete(stored));
-      try {
-        if (!(await stored)) {
-          notify(SAVE_FAILED, { error: true, sticky: true });
-          return { status: "failed" };
+      // What `add` resolves with: the answer, when one comes before the pass it asked for ends.
+      const settle = async () => {
+        try {
+          if (!(await stored)) {
+            notify(SAVE_FAILED, { error: true, sticky: true });
+            return { status: "failed" };
+          }
+          repaint();
+          if (dropped) {
+            showParked(); // its toast closes, or shows the next one
+            tabs.postMessage({ dropped: true });
+          }
+          await sync.request({ hidden: urgent });
+          const after = await readAll();
+          const outcome = outcomes.get(id);
+          if (outcome) return outcome;
+          // Another tab sent it, or a newer add replaced it: the store says which.
+          const refusal = after.parked.find((record) => record.id === id);
+          if (refusal) return { status: "refused", error: refusal.error, code: refusal.code };
+          return { status: after.entries.some((record) => record.key === key) ? "queued" : "sent" };
+        } finally {
+          forms.delete(id);
+          outcomes.delete(id);
         }
-        repaint();
-        await sync.request({ hidden: urgent });
-        const after = await readAll();
-        const outcome = outcomes.get(id);
-        if (outcome) return outcome;
-        // Another tab sent it, or a newer add replaced it: the store says which.
-        const refusal = after.parked.find((record) => record.id === id);
-        if (refusal) return { status: "refused", error: refusal.error, code: refusal.code };
-        return { status: after.entries.some((record) => record.key === key) ? "queued" : "sent" };
-      } finally {
-        forms.delete(id);
-        outcomes.delete(id);
-      }
+      };
+      const result = settle();
+      result.stored = stored;
+      return result;
     }
 
     // Takes an entry out of the queue and resolves with it; null when it is being sent or is gone. `wait` lets the
@@ -536,7 +610,7 @@
               entries.put({
                 id: uuid(), kind: record.kind, key: record.key, data: left.data, seen: handedOn(record),
                 label: left.label ?? record.label, queued_at: Date.now(), queued_on: localDay(), seq: record.seq,
-                claimed: false, attempted: false,
+                waiting_since: waitingSince(record), claimed: false, attempted: false,
               });
             } else entries.delete(record.key);
             done(record);
@@ -574,7 +648,7 @@
 
     async function flushAll() {
       await ready;
-      await sync.request();
+      await sync.request({ resume: true }); // the user's own action: they may have logged in again elsewhere
       return (await list()).length === 0;
     }
 

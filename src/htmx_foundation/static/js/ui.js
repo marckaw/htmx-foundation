@@ -52,6 +52,7 @@
     toast.className = error ? 'toast toast--error' : 'toast';
     toast.setAttribute('role', error ? 'alert' : 'status');
     const text = document.createElement('span');
+    text.className = 'toast-text';
     text.textContent = message;
     toast.append(text);
     if (undo || error || actions.length) {
@@ -88,6 +89,7 @@
     region.hidden = false;
     region.append(toast);
     liftToasts();
+    region.scrollTop = region.scrollHeight; // in a stack taller than the screen, the new one shows
     if (!error) toast._timer = setTimeout(() => removeToast(toast), undo || actions.length ? 8000 : 4000);
     return toast;
   }
@@ -427,15 +429,19 @@
   //    away, its neighbours' ids) keeps its viewport position; a deletion
   //    anchors on what sits above the removed element, so the page stays still
   //    and the next card closes up into the gap under the pointer;
-  //  - focus goes back to the same control (by id, data-focus-key or name), else
-  //    the next card's first link/button, else the swap target.
+  //  - focus goes back to the same control (by id, else by data-focus-key or name inside
+  //    the id'd element that held it). If the control is gone or can no longer take focus,
+  //    that element (its row) takes it, or the neighbouring row if the row went too. A control with no id'd
+  //    element around it hands on to the first link/button of the triggering element or its
+  //    neighbours. Else the swap target.
   const FOCUSABLE = 'a[href], button:not(:disabled), summary, [tabindex]:not([tabindex="-1"])';
+  const CONTROL = 'a[href], button, input, select, textarea, summary';
   const snapshots = new WeakMap();
-  function neighbourIds(element) {
+  function neighbourIds(element, limit = 2) {
     const ids = [];
     for (const step of ['nextElementSibling', 'previousElementSibling']) {
       let count = 0;
-      for (let node = element[step]; node && count < 2; node = node[step]) {
+      for (let node = element[step]; node && count < limit; node = node[step]) {
         if (node.id) { ids.push(node.id); count += 1; }
       }
     }
@@ -476,6 +482,18 @@
     }
     return ids;
   }
+  // The id'd elements around the focused control, innermost first, each with its neighbours'
+  // ids: after a swap they say which row, if any, was removed. A row that was itself left
+  // focused counts as the innermost.
+  function focusChain(element) {
+    const chain = [];
+    const isRow = element.getAttribute('tabindex') === '-1' && !element.matches(CONTROL);
+    let node = (isRow ? element : element.parentElement)?.closest('[id]');
+    for (; node && node !== document.body; node = node.parentElement?.closest('[id]')) {
+      chain.push({ id: node.id, neighbours: neighbourIds(node, Infinity) });
+    }
+    return chain;
+  }
   function snapshot(detail) {
     const target = detail.target;
     if (!target?.querySelectorAll || target === document.body || detail.requestConfig?.boosted) return null;
@@ -492,7 +510,8 @@
     if (active && active !== document.body && target.contains(active)) {
       focus = {
         element: active, id: active.id, key: active.dataset?.focusKey || '', name: active.getAttribute('name') || '',
-        value: active.getAttribute('value') || '', scopeId: active.parentElement?.closest('[id]')?.id || '',
+        value: active.getAttribute('value') || '', chain: focusChain(active),
+        choice: active.matches('button, input[type="button"], input[type="submit"], input[type="checkbox"], input[type="radio"]'),
         start: active.selectionStart ?? null, end: active.selectionEnd ?? null,
       };
     }
@@ -502,17 +521,60 @@
     };
   }
   function findFocus(info) {
-    const { id, key, name, value, scopeId } = info;
+    const { id, key, name, value, choice, chain } = info;
     if (id && document.getElementById(id)) return document.getElementById(id);
-    const scope = (scopeId && document.getElementById(scopeId)) || document;
+    // A key or name is often shared by every row, so it only counts inside the element that held the control.
+    const scope = chain.length ? document.getElementById(chain[0].id) : document;
+    if (!scope) return null;
     if (key) { const hit = scope.querySelector(`[data-focus-key="${CSS.escape(key)}"]`); if (hit) return hit; }
     if (name) {
-      const withValue = value ? scope.querySelector(`[name="${CSS.escape(name)}"][value="${CSS.escape(value)}"]`) : null;
-      return withValue || scope.querySelector(`[name="${CSS.escape(name)}"]`);
+      const named = `[name="${CSS.escape(name)}"]`;
+      const withValue = value ? scope.querySelector(`${named}[value="${CSS.escape(value)}"]`) : null;
+      // A button's or box's value is what it does: under another value it is another action.
+      return withValue || (choice && value ? null : scope.querySelector(named));
     }
     return null;
   }
-  function restore(info, target) {
+  const onScreen = (node) => node.getClientRects().length && getComputedStyle(node).visibility === 'visible'
+    && !node.closest('[inert]');
+  // Where focus goes when the control is gone, never to a control, so a following Enter acts on
+  // nothing: the element that held it (its row), if that stayed. Else the outermost missing element
+  // around it is what was removed (the row, not a wrapper inside it): the row after it takes the
+  // focus, else the one before, else what held it.
+  function rowFor(chain) {
+    const byId = (id) => document.getElementById(id);
+    const canTake = (node) => node && !node.matches(CONTROL) && onScreen(node);
+    let kept = chain.findIndex((link) => byId(link.id));
+    if (kept === -1) kept = chain.length;
+    // In a row that stayed, an emptied wrapper would show no focus ring: what holds it takes the focus.
+    const holds = (node) => canTake(node) && (kept || node.getBoundingClientRect().height);
+    return chain[kept - 1]?.neighbours.map(byId).find(canTake)
+      || chain.slice(kept).map((link) => byId(link.id)).find(holds) || null;
+  }
+  function firstControl(ids) {
+    for (const id of ids) {
+      const card = document.getElementById(id);
+      const control = card && (card.matches(FOCUSABLE) ? card : card.querySelector(FOCUSABLE));
+      if (control) return control;
+    }
+    return null;
+  }
+  // Focuses `node` and says whether it took it.
+  function giveFocus(node) {
+    // A row or region, also one rendered again since it was focused: focusable by script, not a Tab stop.
+    if (node.tabIndex < 0 && !node.isContentEditable && !node.hasAttribute('tabindex')) node.tabIndex = -1;
+    node.focus({ preventScroll: true });
+    return document.activeElement === node;
+  }
+  // htmx keeps the old class and style on a same-id replacement until it settles, so it may only now be hidden.
+  const settling = new WeakMap();
+  document.addEventListener('htmx:afterSettle', (event) => {
+    const recheck = event.detail?.xhr && settling.get(event.detail.xhr);
+    if (!recheck) return;
+    settling.delete(event.detail.xhr);
+    recheck();
+  });
+  function restore(info, target, xhr) {
     info.open.forEach((id) => { const details = document.getElementById(id); if (details) details.open = true; });
     // Scroll: the first anchor that still exists goes back to where it was.
     const anchorId = info.anchors.find((id) => info.tops[id] !== undefined && document.getElementById(id)?.getClientRects().length);
@@ -523,25 +585,21 @@
     // Focus.
     const focus = info.focus;
     if (!focus || focus.element.isConnected) return;
-    let next = findFocus(focus);
-    if (!next) {
-      for (const id of info.ids) {
-        const card = document.getElementById(id);
-        next = card && (card.matches(FOCUSABLE) ? card : card.querySelector(FOCUSABLE));
-        if (next) break;
-      }
+    const moveOn = () => {
+      const next = (focus.chain.length ? rowFor(focus.chain) : firstControl(info.ids))
+        || (info.targetId && document.getElementById(info.targetId)) || (target?.isConnected ? target : null);
+      if (next) giveFocus(next);
+    };
+    // A replacement that is disabled, hidden or in a closed menu takes no focus: the control counts as gone.
+    const same = findFocus(focus);
+    if (!same || !giveFocus(same)) return moveOn();
+    if (focus.start !== null && same.setSelectionRange) {
+      try { same.setSelectionRange(focus.start, focus.end); } catch (err) { /* not a text field */ }
     }
-    if (!next) {
-      const region = (info.targetId && document.getElementById(info.targetId)) || (target?.isConnected ? target : null);
-      if (region) {
-        if (!region.matches(FOCUSABLE) && !region.hasAttribute('tabindex')) region.tabIndex = -1;
-        next = region;
-      }
-    }
-    if (!next) return;
-    next.focus({ preventScroll: true });
-    if (focus.start !== null && next.setSelectionRange && next === document.activeElement) {
-      try { next.setSelectionRange(focus.start, focus.end); } catch (err) { /* not a text field */ }
+    if (same.id) {
+      settling.set(xhr, () => {
+        if ((document.activeElement === same || document.activeElement === document.body) && !onScreen(same)) moveOn();
+      });
     }
   }
   // htmx fires afterSwap on the elements it inserted, which bubbles to the
@@ -552,7 +610,7 @@
     const saved = xhr && snapshots.get(xhr);
     if (!saved) return;
     snapshots.delete(xhr);
-    restore(saved.info, saved.target);
+    restore(saved.info, saved.target, xhr);
   }
   document.addEventListener('htmx:beforeSwap', (event) => {
     const detail = event.detail;
@@ -589,9 +647,15 @@
   function selectChanged(select) {
     const options = Array.from(select.options);
     if (select.multiple || select.size > 1) return options.some((o) => o.selected !== o.defaultSelected);
-    if (!options.length) return false;
-    const preset = options.findIndex((o) => o.defaultSelected);
-    return select.selectedIndex !== (preset === -1 ? 0 : preset);
+    // What the browser picks on load: the last preset option, else the first one that is not disabled.
+    const initial = options.filter((o) => o.defaultSelected).pop() || options.find((o) => !o.matches(':disabled'));
+    return !!initial && select.selectedIndex !== initial.index;
+  }
+  // What the browser makes of the default: a range or color input without one still has a value.
+  function loadedValue(field) {
+    const copy = field.cloneNode();
+    copy.value = field.defaultValue;
+    return copy.value;
   }
   function unsavedInput() {
     for (const field of document.querySelectorAll('input, textarea, select')) {
@@ -602,11 +666,12 @@
       } else if (field.type === 'file') {
         if (field.files && field.files.length) return true;
       } else if (!['hidden', 'submit', 'button', 'reset', 'image'].includes(field.type)) {
-        if (field.value !== field.defaultValue) return true;
+        if (field.value !== loadedValue(field)) return true;
       }
     }
     return false;
   }
+  window.ui = Object.assign(window.ui || {}, { unsavedInput });
   function loadedOk() {
     const entry = performance.getEntriesByType?.('navigation')?.[0];
     return !entry || !entry.responseStatus || entry.responseStatus === 200;

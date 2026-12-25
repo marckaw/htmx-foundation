@@ -158,6 +158,8 @@ All are dependency-free and use delegated events, so HTMX-replaced fragments nee
   - Toasts: `window.ui.notify(message, {error, undo})`, or a response header `HX-Trigger: {"notify": "Saved"}` (or
     `{"notify": {"value": "Approved", "undo": "/path"}}`; Undo POSTs the path through htmx). Confirmations fade after
     4s; errors stay until dismissed or a later request succeeds. While the on-screen keyboard is up, the toast sits above it.
+    A long message scrolls inside its toast, so the buttons stay on screen; where they would squeeze the text, they sit
+    below it. A stack of toasts taller than the screen scrolls too.
   - Request feedback: pending state on the triggering control; 4xx responses are not swapped unless the server sets
     `X-UI-Partial: 1` (use it for rendered error partials). A `[data-feedback-scope]` or `[data-request-feedback]`
     region keeps its message inline.
@@ -166,7 +168,13 @@ All are dependency-free and use delegated events, so HTMX-replaced fragments nee
   - Scroll anchoring across swaps: it records the screen position of the triggering element's id'd ancestors and
     neighbours, and scrolls by the difference afterwards. After a deletion it anchors on what sits above. Give list items
     stable `id`s. Set `htmx.config.defaultFocusScroll = false`.
-  - Focus restoration after a swap, by `id`, `data-focus-key` or `name`, falling back to the next card's first control.
+  - Focus restoration after a swap: the same control by `id`, else by `data-focus-key` or `name` inside the id'd
+    element that held it, so rows may share a key. When the control is gone, or its replacement cannot take focus
+    (disabled, hidden, in a closed menu), the row itself takes it; when the swap removed the row, the next row does
+    (else the previous one, else the list). Enter then does nothing and Tab goes on from there. A link or button never
+    takes it in a row's place. A button, checkbox or radio is found by `name` only with its old `value`. Give every
+    row, and any element with an `id` around a control, an `id` that stays the same across renders: a row without one
+    lets a shared key find another row's control.
   - Poll guard: a background refresh (`hx-trigger="every 30s"` or `app:visible from:body`, GET only) is skipped while its
     target holds a focused text field, a `[data-editing]` region or unsent input. Opt out with `data-poll-guard="off"`.
     A recipe: `hx-get="/list" hx-trigger="every 30s [document.visibilityState=='visible'], app:visible from:body"
@@ -179,6 +187,9 @@ All are dependency-free and use delegated events, so HTMX-replaced fragments nee
   - Resume reload: a page hidden for 10 minutes or more reloads when it becomes visible again, unless the browser is
     offline, the page did not load as a 200, an element has `data-no-resume-reload`, or a form field was edited. Otherwise
     it fires `app:visible` on `body`.
+  - `window.ui.unsavedInput()` is that "edited" check, for an app's own reload or leave guard: true when any `input`,
+    `textarea` or `select` on the page, inside a form or not, differs from what it loaded with (hidden fields and buttons
+    don't count). A value a script sets counts as an edit.
 - **`menu.js`**: the drawer toggle; focus is trapped while open and restored on close; `--topbar-height` is measured, so
   never hard-code the drawer's offset.
 - **`combobox.js`**: `input[data-combobox]` with a `<datalist>` (options may carry `label` and `data-meta`) or
@@ -211,6 +222,7 @@ const queue = writeQueue.create({
       value: (entry) => entry.data.cents,              // optional: what `seen` compares
       typed: (entry) => `$${entry.data.cents / 100}`,  // optional: what the refusal toast says was entered
       undone: (entry) => null,                         // optional: {data, label} that stays queued after an undo
+      replaces: false,                                 // optional: each write holds the whole record (below)
     },
   },
   paint: (entries) => {},             // draw every queued mark
@@ -220,22 +232,26 @@ const queue = writeQueue.create({
   legacy: [{database: "shop-outbox", queue: "writes", parked: "failed", keepDatabase: false,
             convert: (record, {parked}) => ({kind: "price", data: {}, label: "..."})}],
 });
-await queue.add({kind: "price", key: "item:7", data: {item: 7, cents: 250}, seen: [200], label: "Milk"});
+const adding = queue.add({kind: "price", key: "item:7", data: {item: 7, cents: 250}, seen: [200], label: "Milk"});
+await adding.stored;      // the device holds it (false: it could not); a page may navigate now
+await adding;             // {status, ...}, after the send
 await queue.undo(id);     // the user's Undo or Remove: waits for a send in progress, says when it is too late
 await queue.remove(id);   // without waiting or messages; false when it is being sent or is gone
 await queue.list();       // waiting entries, oldest first
-await queue.flush();      // true when nothing is left waiting
+await queue.flush();      // tries again, also after a login pause; true when nothing is left waiting
 ```
 
-- **Entries** are `{id, kind, key, data, seen, label, queued_at, queued_on, seq, claimed, attempted}`. `id` is new on every `add` and is sent as `client_id` (a `body` that returns its own `client_id` overrides it). One entry waits per `key`; a new one replaces it and goes to the end. `queued_on` is the device's date.
+- **Entries** are `{id, kind, key, data, seen, label, queued_at, queued_on, waiting_since, seq, claimed, attempted}`. `id` is new on every `add` and is sent as `client_id` (a `body` that returns its own `client_id` overrides it). One entry waits per `key`; a new one replaces it and goes to the end. `queued_on` is the device's date. `queued_at` is when the write was made (Retry and Keep mine keep it; what an Undo leaves is a new write); `waiting_since` is when its key began to wait, which a replacement keeps (an entry stored by 0.12.0 or imported from a legacy store may lack it).
 - **`add`** resolves `{status, body, error, code}` with `status` `sent`, `queued`, `refused`, `removed` (taken back while `add` waited) or `failed` (not stored; the queue shows the message, the app puts the page back). `urgent: true` sends from a page being hidden. `form`: while that element is connected, a refusal is returned and the entry dropped; without it the entry is parked.
+- **`add(...).stored`** resolves true once the write's transaction has committed, false when the device could not store it; it never rejects. Use it when the page must leave right after a write: `add` itself waits for the send, up to the POST deadline (`outboxSync.POST_DEADLINE`). The property is on the promise `add` returns, so it is lost when an `async` wrapper returns that promise: read it from what `add` returned.
+- **`replaces`** is for a kind whose every write is a full snapshot of its record. A new `add` under a key then deletes that key's parked entries, in the transaction that stores it, instead of leaving them with Discard only, and their toast closes or shows the next one. Without it they stay.
 - **`seen`** is a list of the values the user was looking at. A replaced entry hands its own on, plus its `value` if it may have reached the server. The value the server last took under the key is added too, since the page may not show it yet.
 - **`undone`** runs when the user takes an entry back (`queue.undo` or the Remove button; `queue.remove` never calls it). Return `{data, label}` to keep a part of it waiting under the same kind and key, such as an amount typed before an action that used it, or null to keep nothing.
-- **Answers:** a 2xx with JSON `ok: true` removes the entry. 401 or a redirect pauses for login. 408, 429, 5xx, a network error, the 10 s deadline and any other answer keep it. Any other 4xx parks it: answer `{ok: false, error, code, current, retry}`, `error` a full sentence, `retry: false` when a resend cannot succeed, `code: "changed"` with `current` for a conflict (the toast's Retry then reads "Keep mine" and resends with `seen: [current]`).
+- **Answers:** a 2xx with JSON `ok: true` removes the entry. 401 or a redirect pauses for login. 408, 429, 5xx, a network error, the POST deadline and any other answer keep it. Any other 4xx parks it: answer `{ok: false, error, code, current, retry}`, `error` a full sentence, `retry: false` when a resend cannot succeed, `code: "changed"` with `current` for a conflict (the toast's Retry then reads "Keep mine" and resends with `seen: [current]`).
 - **The server** records each `client_id` once, in the same transaction as the change (Base's `applied_writes` module).
-- **`paint`** runs on load, after each htmx settle and after every add, remove, sync and park. First clear every mark it made, then draw the current ones; never overwrite a focused field. `writeQueue.badge(entry)` returns the "queued" badge with its Remove button, hidden for the first second; the queue handles the tap.
+- **`paint`** runs on load, after each htmx settle and after every add, remove, sync and park. First clear every mark it made, then draw the current ones; never overwrite a focused field. `writeQueue.badge(entry)` returns the "queued" badge with its Remove button, hidden until the key has waited a second; the queue handles the tap.
 - The shell's `#queue-status` line counts what is waiting. A page without the shell adds `<p id="queue-status" class="queue-status" role="status" hidden></p>`.
-- **Legacy:** old entries are imported before the first send under key `<kind>:<id>`, keep their id as `client_id` (`convert` may return `id`), and the old database is deleted once empty unless `keepDatabase`. Set `keepDatabase` when the app's old code has no `onversionchange` handler that closes its connection: a tab still running it would block the delete, then lose what it queued meanwhile.
+- **Legacy:** old entries are imported before the first send, oldest first by `seq`, else `queuedAt` or `queued_at` (a number or an ISO string; `convert` may return `queued_at` as either), under key `<kind>:<id>`, keep their id as `client_id` (`convert` may return `id`), and the old database is deleted once empty unless `keepDatabase`. An import never overwrites a later entry: when the queue already holds one under the same key (a parked one: the same id) with a later `queued_at`, the old record is deleted without being written. Equal times write. A `convert` that returns no `queued_at` counts as 0, so it loses to any entry that has a time: return it. For a kind that `replaces`, a later entry under the key, waiting or parked, wins either way, and earlier parked ones go; for others, a parked one that a later write has overtaken gets no Retry. The old store must hold plain JSON data. An old record is deleted only while it is still what was read: one that an old tab saved again meanwhile is imported too. `convert` can run more than once for a key. Set `keepDatabase` when the app's old code has no `onversionchange` handler that closes its connection: a tab still running it would block the delete, then lose what it queued meanwhile.
 - Entries send only while the app is open, or once as it goes to the background.
 
 ## PWA rules

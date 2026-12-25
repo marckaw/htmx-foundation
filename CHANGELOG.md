@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.13.0 - 2026-12-25
+
+- `write-queue.js`: `add()`'s promise has `stored`, which says when the device holds the write; a kind with `replaces: true` drops the refused writes a newer one replaces; a replaced write keeps its "queued" mark; importing an old store keeps the order of old entries and never overwrites a later one; `flush()` sends again after a login pause.
+- `outbox-sync.js`: a resume asked for while a pass is running is no longer lost when that pass finds the login expired.
+- `ui.js`: new `window.ui.unsavedInput()`. When a swap removes the focused control, focus goes to its row or the neighboring row, never to another row's control. Give list rows a stable `id`.
+- Toasts: a long message scrolls inside its toast, so the buttons stay on screen. `#request-feedback` now has padding; check an app that restyles it.
+
 ## v0.12.0 - 2026-12-24
 
 - New `js/write-queue.js`: a shared offline write queue (README, "Offline write queue"). Writes are stored on the device first, sent when the server is reachable, parked with Retry and Discard when refused, and counted in the shell's new `#queue-status` line.

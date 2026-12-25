@@ -423,22 +423,35 @@ button.selected, .button.selected, button[aria-pressed="true"]:not(.danger) {
 #request-feedback {
   position: fixed; z-index: 50; left: 50%; transform: translateX(-50%);
   /* The keyboard (--keyboard-inset, set by ui.js) covers whatever --toast-offset clears, so take the larger. */
-  bottom: calc(var(--space-4) + max(var(--toast-offset, 0px) + env(safe-area-inset-bottom), var(--keyboard-inset, 0px)));
-  width: min(28rem, calc(100vw - var(--space-3) * 2));
+  bottom: max(var(--toast-offset, 0px) + env(safe-area-inset-bottom), var(--keyboard-inset, 0px));
+  /* A stack taller than the screen scrolls. The padding is the gap to the screen's edge, and room for the shadows. */
+  max-height: calc(100dvh - max(var(--toast-offset, 0px) + env(safe-area-inset-bottom), var(--keyboard-inset, 0px)));
+  overflow-y: auto; overscroll-behavior: contain;
+  width: min(28rem + var(--space-3) * 2, 100vw);
   display: flex; flex-direction: column; gap: var(--space-2);
-  margin: 0; padding: 0; border: 0; background: none; color: inherit;
+  margin: 0; padding: var(--space-3) var(--space-3) var(--space-4); border: 0; background: none; color: inherit;
   pointer-events: none;
 }
 body:has(.offline-banner:not([hidden])) { --toast-offset: 3rem; }
 .toast {
-  display: flex; align-items: center; justify-content: space-between; gap: var(--space-2);
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2);
   padding: var(--space-2) var(--inset); pointer-events: auto;
   border: 1px solid var(--border); border-radius: var(--radius-control);
   background: var(--surface); color: var(--text); box-shadow: var(--shadow-pop);
   overflow-wrap: anywhere; animation: toast-in .15s ease-out;
 }
 .toast--error { border-color: var(--danger); color: var(--danger); }
-.toast > .toast-actions { display: flex; flex: none; align-items: center; gap: var(--space-1); }
+/* A long message scrolls inside its toast, so the buttons stay on screen, also above the keyboard. Where the
+   buttons would leave the text less than 9rem, they go below it. */
+.toast > .toast-text {
+  flex: 1 1 0; min-width: 9rem;
+  max-height: min(16rem, (100dvh - var(--keyboard-inset, 0px)) * .4);
+  overflow-y: auto; overscroll-behavior: contain;
+}
+.toast > .toast-actions {
+  display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--space-1);
+  max-width: 100%; margin-inline-start: auto;
+}
 @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } }
 
 [aria-busy="true"] { cursor: progress; opacity: .65; }
