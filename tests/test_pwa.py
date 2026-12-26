@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import sys
 import time
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -96,10 +97,17 @@ OUTBOX_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Outbox<
 </script></head><body><h1>Outbox</h1></body></html>"""
 
 
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # The deadline tests make the page hang up before its answer: not worth a trace.
+        if not isinstance(sys.exception(), (BrokenPipeError, ConnectionResetError)):
+            super().handle_error(request, client_address)
+
+
 class Fixture:
     def __init__(self):
         self.held = Event()
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
+        self.server = Server(("127.0.0.1", 0), self.handler())
         self.thread = Thread(target=self.server.serve_forever, daemon=True)
 
     @property

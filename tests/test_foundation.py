@@ -760,6 +760,200 @@ def test_a_removed_rows_focus_goes_to_the_neighbouring_row_itself(browser, tag, 
         page.close()
 
 
+def menu_rows(rows, *, version=1, attrs=None, menus=(1, 2, 3)):
+    """Rows with a ⋯ menu whose one action the server answers by rendering the list again."""
+    body = ''.join(
+        f'<article class="card" id="row-{n}">Row {n}'
+        + (render('dropdown', f"{{% call dropdown('⋯', summary_class='icon-button', summary_attrs={ {'aria-label': 'More', **(attrs or {})} }) %}}"
+                  f'<button type="button" hx-post="/act" hx-target="#box" hx-swap="outerHTML">Act on {n}</button>'
+                  '{% endcall %}') if n in menus else '')
+        + '</article>' for n in rows)
+    return f'<div id="box" data-version="{version}">{body}</div>'
+
+
+@pytest.mark.parametrize('attrs', [{}, {'data-focus-key': 'more'}], ids=['label', 'key'])
+@pytest.mark.parametrize('after, expected', [
+    ({'rows': [1, 2, 3]}, 'row-2 summary'),  # the menu's button is still there
+    ({'rows': [1, 2, 3], 'menus': (1, 3)}, 'row-2'),  # only the button went: the row
+    ({'rows': [1, 3], 'menus': (1, 3)}, 'row-3'),  # the row went: the next one
+], ids=['button', 'row', 'neighbour'])
+def test_a_menu_action_hands_the_focus_on(browser, attrs, after, expected):
+    routes = {}
+    page = page_for(browser, menu_rows([1, 2, 3], attrs=attrs), routes=routes)
+    try:
+        routes['/act'] = {'content_type': 'text/html', 'body': menu_rows(version=2, attrs=attrs, **after)}
+        page.click('#row-2 summary')
+        page.locator('#row-2 .dropdown-panel button').focus()
+        page.keyboard.press('Enter')
+        page.wait_for_selector('#box[data-version="2"]')
+        where = page.evaluate("""() => { const a = document.activeElement;
+            return a.matches('summary') ? `${a.closest('article').id} summary` : a.id || a.tagName; }""")
+        assert where == expected
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize('nested', [False, True], ids=['rows-without-ids', 'child-row'])
+def test_a_label_two_menus_shared_does_not_pick_one_of_them(browser, nested):
+    def menu(n):
+        return (f'<details class="dropdown"><summary>More</summary><div class="dropdown-panel">'
+                f'<button type="button" hx-post="/act" hx-target="#box" hx-swap="outerHTML">Act on {n}</button></div></details>')
+
+    def box(*rows, version=1):
+        return f'<div id="box" data-version="{version}">{"".join(rows)}</div>'
+
+    if nested:  # the group's own menu goes, its child's stays
+        before = box(f'<div id="group">{menu(1)}<div id="child">{menu(2)}</div></div>')
+        after, expected = box(f'<div id="group"><div id="child">{menu(2)}</div></div>', version=2), 'group'
+    else:
+        before = box(f'<div>{menu(1)}</div>', f'<div>{menu(2)}</div>')
+        after, expected = box(f'<div>{menu(2)}</div>', version=2), 'box'
+    page = page_for(browser, before, routes={'/act': {'content_type': 'text/html', 'body': after}})
+    try:
+        page.locator('summary').first.click()
+        page.locator('button').first.focus()
+        page.keyboard.press('Enter')
+        page.wait_for_selector('#box[data-version="2"]')
+        assert page.evaluate("document.activeElement.id") == expected
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize('close', ['tap', 'script'])
+def test_a_menu_that_closes_around_the_focus_hands_it_to_its_button(browser, close):
+    # An action the page's own script handles closes the menu; one that moved the focus itself keeps it there.
+    body = ('<details class="dropdown"><summary>Menu</summary><div class="dropdown-panel">'
+            '<button type="button" id="plain">Plain</button><button type="button" id="moves">Moves</button></div></details>'
+            '<input id="field">')
+    page = page_for(browser, body)
+    try:
+        page.evaluate("document.getElementById('moves').addEventListener('click', () => document.getElementById('field').focus())")
+        page.click('summary')
+        if close == 'tap':
+            page.click('#plain')
+        else:
+            page.focus('#plain')
+            page.evaluate('window.scrollBy(0, 50); window.dispatchEvent(new Event("scroll"))')
+            page.wait_for_timeout(350)
+            page.evaluate('window.dispatchEvent(new Event("scroll"))')
+        expect(page.locator('details')).not_to_have_attribute('open', '')
+        expect(page.locator('summary')).to_be_focused()
+        page.click('summary')
+        page.click('#moves')
+        expect(page.locator('#field')).to_be_focused()
+    finally:
+        page.close()
+
+
+def filter_region(marker):
+    options = ''.join(f'<option{" selected" if value == "B" else ""}>{value}</option>' for value in 'ABC')
+    return (f'<div id="live" data-v="{marker}" hx-get="/live" hx-trigger="app:visible from:body" hx-target="this" hx-swap="outerHTML">'
+            f'<select name="preset">{options}</select><select name="plain"><option>X</option><option>Y</option></select>'
+            '<select name="many" multiple><option>M</option><option>N</option></select>'
+            '<input type="range"><input type="color"><button type="button">Apply</button></div>')
+
+
+@pytest.mark.parametrize('name, value', [('preset', 'C'), ('plain', 'Y'), ('many', 'N'), (None, None)],
+                         ids=['preset', 'plain', 'multiple', 'untouched'])
+def test_a_background_refresh_waits_for_a_changed_select(browser, name, value):
+    page = page_for(browser, filter_region('1'), routes={'/live': {'content_type': 'text/html', 'body': filter_region('2')}})
+    try:
+        if name:
+            page.select_option(f'select[name={name}]', value)
+        page.focus('button')
+        page.evaluate("document.body.dispatchEvent(new CustomEvent('app:visible'))")
+        if not name:
+            page.wait_for_selector('#live[data-v="2"]')
+            return
+        page.wait_for_timeout(200)
+        assert ('GET', '/live') not in page.calls
+        assert page.evaluate(f"document.querySelector('select[name={name}]').value") == value
+    finally:
+        page.close()
+
+
+def box_region(marker, submit):
+    # The box and the radios of a form with `submit` may sit outside the region's form element too.
+    return (f'<div id="live" data-v="{marker}" hx-get="/live" hx-trigger="app:visible from:body" hx-target="this" hx-swap="outerHTML">'
+            '<form id="archive"><input type="checkbox" name="all"><input type="radio" name="r" value="1" checked>'
+            f'<input type="radio" name="r" value="2"></form>{submit}<button type="button" id="other">Other</button></div>')
+
+
+@pytest.mark.parametrize('submit, box, waits', [
+    ('<button form="archive">Archive</button>', 'input[name=all]', True),
+    ('<input type="submit" form="archive">', 'input[value="2"]', True),
+    ('<button type="button" form="archive">Archive</button>', 'input[name=all]', False),
+    ('<button form="archive">Archive</button>', None, False),
+], ids=['checkbox', 'radio', 'no-submit', 'untouched'])
+def test_a_background_refresh_waits_for_a_changed_box_in_a_form_to_submit(browser, submit, box, waits):
+    page = page_for(browser, box_region('1', submit),
+                    routes={'/live': {'content_type': 'text/html', 'body': box_region('2', submit)}})
+    try:
+        if box:
+            page.check(box)
+        page.focus('#other')
+        page.evaluate("document.body.dispatchEvent(new CustomEvent('app:visible'))")
+        if not waits:
+            page.wait_for_selector('#live[data-v="2"]')
+            return
+        page.wait_for_timeout(200)
+        assert ('GET', '/live') not in page.calls
+        assert page.is_checked(box)
+    finally:
+        page.close()
+
+
+SAVES = 'hx-post="/save" hx-trigger="change" hx-swap="none"'
+LOOKUP = 'hx-get="/save" hx-trigger="change" hx-swap="none"'
+SELECT = '<select %s><option>A</option><option>B</option></select>'
+BOX = '<form><input type="checkbox" %s><button>Archive</button></form>'
+RADIOS = '<form><input type="radio" name="r" value="1" checked %s><input type="radio" name="r" value="2" %s><button>Go</button></form>'
+
+
+@pytest.mark.parametrize('control, status, waits', [
+    (SELECT % SAVES, 200, False),
+    (SELECT % LOOKUP, 200, False),  # a filter that applies itself
+    (f'<div {SAVES}>{SELECT % ""}</div>', 200, False),
+    (f'<form {SAVES}>{SELECT % ""}<button>Save</button></form>', 200, False),
+    (BOX % SAVES, 200, False),
+    (RADIOS % (SAVES, SAVES), 200, False),
+    (SELECT % 'data-poll-guard="off"', 200, False),  # saved by the page's own script
+    (BOX % 'data-poll-guard="off"', 200, False),
+    (SELECT % SAVES, 500, True),
+    (f'<form>{SELECT % LOOKUP}<button>Apply</button></form>', 200, True),  # looks something up, still to be submitted
+], ids=['select', 'filter', 'wrapper', 'form', 'box', 'radio', 'select-off', 'box-off', 'failed', 'lookup'])
+def test_a_choice_that_saved_itself_does_not_hold_the_refresh_back(browser, control, status, waits):
+    def region(marker):
+        return (f'<div id="live" data-v="{marker}" hx-get="/live" hx-trigger="app:visible from:body" hx-target="this" '
+                f'hx-swap="outerHTML">{control}<button type="button" id="other">Other</button></div>')
+
+    page = page_for(browser, region('1'), routes={
+        '/live': {'content_type': 'text/html', 'body': region('2')}, '/save': {'status': status, 'body': ''}})
+    fire = "document.body.dispatchEvent(new CustomEvent('app:visible'))"
+    try:
+        def choose(value):
+            if page.locator('#live select').count():
+                page.select_option('#live select', value)
+            else:
+                page.locator('#live input').last.click()
+
+        if 'hx-' in control:
+            with page.expect_response('**/save'):
+                choose('B')
+            page.wait_for_function("!document.querySelector('[aria-busy]')")
+        else:
+            choose('B')
+        page.focus('#other')
+        page.evaluate(fire)
+        if waits:
+            page.wait_for_timeout(200)
+            assert ('GET', '/live') not in page.calls
+        else:
+            page.wait_for_selector('#live[data-v="2"]')
+    finally:
+        page.close()
+
+
 def test_a_focused_row_survives_another_refetch_and_hands_on_when_it_goes(browser):
     routes = {}
     page = page_for(browser, ledger([1, 2, 3, 4]), routes=routes)
@@ -814,6 +1008,7 @@ def test_a_removed_row_is_told_from_a_removed_wrapper_inside_it(browser):
         routes['/box'] = {'content_type': 'text/html', 'body': region(rows, bare, empty)}
         page.evaluate("htmx.trigger('#box', 'refresh')")
         page.wait_for_selector(f'#box[data-v="{len(rows)}-{len(bare)}-{len(empty)}"]')
+        page.wait_for_function("!document.querySelector('.htmx-settling')")  # htmx binds the new region then
 
     try:
         page.focus('#change-1 button')

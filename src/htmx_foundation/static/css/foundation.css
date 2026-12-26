@@ -416,6 +416,7 @@ button.selected, .button.selected, button[aria-pressed="true"]:not(.danger) {
 /* write-queue.js: the count of waiting changes, and the mark on a row that has one. */
 .queue-status { color: var(--muted); }
 .queued-mark { display: inline-flex; align-items: center; gap: var(--space-1); }
+.queued-mark [aria-disabled="true"] { cursor: default; opacity: .6; }
 
 /* Global feedback is a fixed toast: it never sits in the page flow, so a
    "Saved" or error message cannot shove the content down and back up. The

@@ -295,9 +295,11 @@
   // Dropdowns: <details class="dropdown"> with a .dropdown-panel. The panel is
   // moved to position:fixed on open and kept inside the visual viewport.
   const dropdown = '.dropdown';
+  // Focus in a closing panel would fall to the page: the menu's button takes it.
   function closeDropdown(details, restoreFocus = false) {
+    const held = details.querySelector('.dropdown-panel')?.contains(document.activeElement);
     details.open = false;
-    if (restoreFocus) details.querySelector('summary')?.focus({ preventScroll: true });
+    if (restoreFocus || held) details.querySelector('summary')?.focus({ preventScroll: true });
   }
   function placeDropdown(details) {
     const menu = details.querySelector('.dropdown-panel');
@@ -368,13 +370,77 @@
   // [data-editing]; it simply tries again on its next tick. Opt out with
   // data-poll-guard="off". User-triggered and server-event refreshes are never skipped.
   const TEXT_FIELD = 'input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="hidden"]), textarea, select, [contenteditable]';
+  const CHOICE = 'select, input[type="checkbox"], input[type="radio"]';
+  const inSubmittedForm = (field) => Array.from(field.form?.elements || []).some((control) => control.type === 'submit');
+  // A changed box or radio counts only in a form that is submitted later: one that saves itself on tap stays
+  // "changed" until its region is rendered again, and must not hold that back.
+  const awaitsSubmit = (box) => box.checked !== box.defaultChecked && inSubmittedForm(box);
+  // A select or box whose choice htmx has sent is applied: it too stays "changed" until its region is rendered
+  // again. Field -> the choice that was sent. One saved without htmx carries data-poll-guard="off" itself.
+  const appliedChoices = new WeakMap();
+  const sending = new WeakMap(); // xhr -> [[field, choice]]
+  const choice = (field) => (field.tagName === 'SELECT'
+    ? Array.from(field.selectedOptions, (option) => option.index).join() : String(field.checked));
+  function sentChoices({ elt, requestConfig: { verb, triggeringEvent } }) {
+    const form = elt.matches('form') ? elt : (verb !== 'get' && elt.type === 'submit' && elt.form);
+    if (form) return Array.from(form.elements).filter((field) => field.matches(CHOICE));
+    const field = [elt, triggeringEvent?.target].find((node) => node?.matches?.(CHOICE));
+    // A field's own GET in a form that is submitted later only looks something up.
+    if (!field || (verb === 'get' && inSubmittedForm(field))) return [];
+    if (field.type !== 'radio' || !field.form) return [field];
+    return Array.from(field.form.elements).filter((other) => other.type === 'radio' && other.name === field.name);
+  }
+  const settled = (field) => field.matches('[data-poll-guard="off"]') || appliedChoices.get(field) === choice(field);
   function isEditing(target) {
     if (!target?.querySelector) return false;
     const active = document.activeElement;
     if (active && target.contains(active) && active.matches(TEXT_FIELD)) return true;
     if (target.matches('[data-editing]') || target.querySelector('[data-editing]')) return true;
-    return Array.from(target.querySelectorAll('input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="hidden"]), textarea'))
-      .some((field) => field.value !== field.defaultValue);
+    if (Array.from(target.querySelectorAll('input[type="checkbox"], input[type="radio"]')).some((box) => awaitsSubmit(box) && !settled(box))) return true;
+    return Array.from(target.querySelectorAll('input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="hidden"]), textarea, select'))
+      .some((field) => (field.tagName === 'SELECT' ? selectChanged(field) && !settled(field)
+        : field.value !== loadedValue(field) && !field.matches('[data-poll-guard="off"]')));
+  }
+  // A page's own refetch of the region `options.target` (htmx.ajax's context), and whether this request's answer
+  // redrew it: what `write-queue.js` asks of `refresh` with `keepSent`. Held back, like a poll, while the user has
+  // input in the region, with the same data-poll-guard="off". False also when the page has no such region: the page
+  // that has it may be opened from an offline copy. One at a time: while one is out, htmx puts off a second.
+  const REFETCH_TIMEOUT = 30000; // a connection that died silently must not hold up the next try
+  let refetches = Promise.resolve();
+  function refetch(url, options) {
+    const run = refetches.then(() => refetchNow(url, options));
+    refetches = run.catch(() => {});
+    return run;
+  }
+  async function refetchNow(url, options) {
+    const region = document.querySelector(options.target);
+    if (!region) return false;
+    const busy = () => !region.closest('[data-poll-guard="off"]') && isEditing(region);
+    if (busy()) return false;
+    // htmx would queue this behind the element's request, answer at once, and drop what the page had queued there.
+    const source = typeof options.source === 'string' ? document.querySelector(options.source) : options.source;
+    if (pending.has(source || document.body)) return false;
+    const event = new Event('app:refetch');
+    let redrawn = false;
+    const limit = ({ detail }) => { if (detail.triggeringEvent === event) detail.timeout ||= REFETCH_TIMEOUT; };
+    // Not swapped in: a redirected answer (a login page), and one that arrives after the user has begun typing.
+    const judge = ({ detail }) => {
+      if (detail.requestConfig?.triggeringEvent !== event) return;
+      const moved = new URL(detail.xhr.responseURL).pathname !== new URL(url, document.baseURI).pathname;
+      if (moved || busy()) detail.shouldSwap = false;
+      redrawn = detail.shouldSwap && detail.xhr.status === 200;
+    };
+    document.addEventListener('htmx:configRequest', limit);
+    document.addEventListener('htmx:beforeSwap', judge);
+    try {
+      await window.htmx.ajax('GET', url, { ...options, event });
+    } catch {
+      return false; // htmx.ajax rejects on a network error, and resolves on an error answer
+    } finally {
+      document.removeEventListener('htmx:configRequest', limit);
+      document.removeEventListener('htmx:beforeSwap', judge);
+    }
+    return redrawn;
   }
   function isBackground(detail) {
     const config = detail.requestConfig || {};
@@ -396,6 +462,9 @@
     if (pending.has(element)) { event.preventDefault(); return; }
     pending.add(element);
     element.setAttribute('aria-busy', 'true');
+    if (event.detail.xhr && event.detail.requestConfig && !isBackground(event.detail)) {
+      sending.set(event.detail.xhr, sentChoices(event.detail).map((field) => [field, choice(field)]));
+    }
   });
   // A response that itself raised an error toast (HX-Trigger notify with error) must not clear it.
   function raisedError(xhr) {
@@ -405,6 +474,8 @@
     const element = event.detail.elt;
     pending.delete(element);
     element.removeAttribute('aria-busy');
+    const { status } = event.detail.xhr || {};
+    if (status >= 200 && status < 300) sending.get(event.detail.xhr)?.forEach(([field, sent]) => appliedChoices.set(field, sent));
     if (event.detail.failed) {
       // A server-rendered error partial (X-UI-Partial) is its own message; a
       // background poll that fails (offline, server restart) is silent and retries.
@@ -502,6 +573,15 @@
     }
     return chain;
   }
+  // A menu's button often has neither id nor key; its label finds it, where the id'd element around it
+  // holds only one so labelled.
+  const MENU_BUTTON = '.dropdown > summary';
+  const menuLabel = (summary) => summary.getAttribute('aria-label') || summary.textContent.trim();
+  function soleMenu(scopeId, label) {
+    const menus = document.getElementById(scopeId)?.querySelectorAll(MENU_BUTTON) || [];
+    const hits = Array.from(menus).filter((summary) => menuLabel(summary) === label);
+    return hits.length === 1 ? hits[0] : null;
+  }
   function snapshot(detail) {
     const target = detail.target;
     if (!target?.querySelectorAll || target === document.body || detail.requestConfig?.boosted) return null;
@@ -516,9 +596,12 @@
     const active = document.activeElement;
     let focus = null;
     if (active && active !== document.body && target.contains(active)) {
+      const chain = focusChain(active);
+      const label = active.matches(MENU_BUTTON) ? menuLabel(active) : '';
       focus = {
         element: active, id: active.id, key: active.dataset?.focusKey || '', name: active.getAttribute('name') || '',
-        value: active.getAttribute('value') || '', chain: focusChain(active),
+        value: active.getAttribute('value') || '', chain,
+        menu: label && soleMenu(chain[0]?.id, label) ? label : '',
         choice: active.matches('button, input[type="button"], input[type="submit"], input[type="checkbox"], input[type="radio"]'),
         start: active.selectionStart ?? null, end: active.selectionEnd ?? null,
       };
@@ -531,7 +614,7 @@
     };
   }
   function findFocus(info) {
-    const { id, key, name, value, choice, chain } = info;
+    const { id, key, name, value, choice, chain, menu } = info;
     if (id && document.getElementById(id)) return document.getElementById(id);
     // A key or name is often shared by every row, so it only counts inside the element that held the control.
     const scope = chain.length ? document.getElementById(chain[0].id) : document;
@@ -543,7 +626,7 @@
       // A button's or box's value is what it does: under another value it is another action.
       return withValue || (choice && value ? null : scope.querySelector(named));
     }
-    return null;
+    return menu ? soleMenu(chain[0].id, menu) : null;
   }
   const onScreen = (node) => node.getClientRects().length && getComputedStyle(node).visibility === 'visible'
     && !node.closest('[inert]');
@@ -612,6 +695,17 @@
         if ((document.activeElement === same || document.activeElement === document.body) && !onScreen(same)) moveOn();
       });
     }
+  }
+  // The same rule for a change that is not an htmx swap: when `change` takes away the control that has the focus,
+  // its row takes it, or the neighbouring row. Focus that did not fall stays where it is.
+  function keepFocus(change) {
+    const active = document.activeElement;
+    const chain = active && active !== document.body ? focusChain(active) : [];
+    change();
+    if (!chain.length || (active.isConnected && onScreen(active))) return;
+    if (document.activeElement !== active && document.activeElement !== document.body) return;
+    const next = rowFor(chain);
+    if (next) giveFocus(next);
   }
   // htmx fires afterSwap on the elements it inserted, which bubbles to the
   // document, but for hx-swap="delete" only on the removed (detached) target.
@@ -682,7 +776,7 @@
     }
     return false;
   }
-  window.ui = Object.assign(window.ui || {}, { unsavedInput });
+  window.ui = Object.assign(window.ui || {}, { unsavedInput, refetch, keepFocus });
   function loadedOk() {
     const entry = performance.getEntriesByType?.('navigation')?.[0];
     return !entry || !entry.responseStatus || entry.responseStatus === 200;

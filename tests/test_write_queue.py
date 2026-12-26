@@ -11,6 +11,7 @@ import pytest
 from playwright.sync_api import expect, sync_playwright
 
 import htmx_foundation
+from test_foundation import HTMX
 
 pytestmark = pytest.mark.browser
 
@@ -32,11 +33,35 @@ document.addEventListener("DOMContentLoaded", () => {
         ...(record.queuedAt ? {queued_at: record.queuedAt} : {}), ...(parked ? {error: record.error} : {})};
     },
   }] : [];
+  // What the app's redraw answers, per tab and across a reload.
+  window.redraws = [];
+  sessionStorage.setItem("loads", Number(sessionStorage.getItem("loads") ?? 0) + 1);
+  // The README's `refresh` that reloads, on a page that shows only "set".
+  const reload = async ({retry} = {}) => {
+    const shows = ["set"];
+    if (retry && !retry.some((kind) => shows.includes(kind))) return [];
+    const answer = await fetch(location.href).catch(() => null);
+    if (!answer?.ok || answer.redirected) return false;
+    await window.queue.shown(Date.now(), shows);
+    location.reload();
+    return shows;
+  };
+  const redraw = (asked) => {
+    const mode = sessionStorage.getItem("redraw");
+    if (mode === "reload") return reload(asked);
+    if (mode?.startsWith("[")) return JSON.parse(mode); // the kinds it says it redrew
+    if (mode === "fail") return false;
+    if (mode === "reject") return Promise.reject(new Error("no redraw"));
+    if (mode === "wait") return new Promise((resolve) => window.redraws.push(resolve));
+    if (mode === "slow") return new Promise((resolve) => setTimeout(resolve, 12000, [])); // past REDRAW_EVERY
+    return true;
+  };
   window.queue = writeQueue.create({
+    keepSent: options.has("keep"),
     name: "test",
     legacy,
     statusNote: "Totals don't include them.",
-    kinds: {set: {
+    kinds: {other: {url: "/api/set", body: (e) => ({name: e.key, amount: e.data.amount, seen: e.seen})}, set: {
       replaces: options.has("replaces"),
       url: "/api/set",
       body: (e) => ({name: e.key, amount: e.data.amount, seen: e.seen}),
@@ -49,12 +74,13 @@ document.addEventListener("DOMContentLoaded", () => {
       const rows = document.getElementById("rows");
       rows.replaceChildren(...entries.map((entry) => {
         const row = document.createElement("div");
+        row.id = `row-${entry.key}`;
         row.append(`${entry.key} ${entry.data.amount} `, writeQueue.badge(entry));
         return row;
       }));
     },
-    synced: (results) => window.synced.push(...results.map((r) => r.entry.data.amount)),
-    refresh: () => { window.refreshed += 1; },
+    synced: (results) => { window.synced.push(...results.map((r) => r.entry.data.amount)); return redraw(results); },
+    refresh: (asked) => { window.refreshed += 1; return redraw(asked); },
   });
 });
 </script></body></html>""" % "".join(f'<script src="/static/{path}" defer></script>' for path in SCRIPTS)
@@ -67,6 +93,7 @@ class Site:
         self.received: list[dict] = []
         self.script: list = []  # "ok", "drop", or (status, body)
         self.hold: Event | None = None
+        self.gate = Event()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
         self.server.daemon_threads = True
         Thread(target=self.server.serve_forever, daemon=True).start()
@@ -81,6 +108,7 @@ class Site:
     def stop(self):
         if self.hold:
             self.hold.set()
+        self.gate.set()
         self.server.shutdown()
         self.server.server_close()
 
@@ -102,6 +130,11 @@ class Site:
                     asset = htmx_foundation.STATIC_DIR / path.removeprefix("/static/")
                     kind = "text/css" if path.endswith(".css") else "text/javascript"
                     return self.send(200, kind, asset.read_bytes())
+                if path == "/moved":
+                    self.send_response(303)
+                    self.send_header("Location", "/elsewhere")
+                    self.send_header("Content-Length", "0")
+                    return self.end_headers()
                 return self.send(200, "text/html", PAGE.encode())
 
             def do_POST(self):
@@ -109,6 +142,9 @@ class Site:
                 answer = site.script.pop(0) if site.script else "ok"
                 if site.hold:
                     site.hold.wait(30)
+                if answer == "hold":
+                    site.gate.wait(30)
+                    answer = "ok"
                 if answer == "drop":
                     self.close_connection = True
                     return None
@@ -354,9 +390,19 @@ def test_remove_during_the_send_says_it_was_already_sent(page, site):
     expect(button).to_be_visible()
     assert page.evaluate("async () => window.queue.remove((await window.queue.list())[0].id)") is False
     button.click()
-    page.wait_for_timeout(300)  # the tap is waiting for the pass
+    wait_for_waiting_tap(page)
     site.hold.set()
     expect(page.locator(".toast")).to_contain_text("Already sent.")
+
+
+def test_remove_on_a_mark_whose_entry_is_gone_says_so(page):
+    """The mark stays until the refetch after the send ends: a tap then must not look like a removal."""
+    redraws(page, "wait")
+    page.evaluate("() => { window.queue.add({kind: 'set', key: 'a', data: {amount: 5}, label: 'Row a'}); }")
+    page.wait_for_function("() => window.redraws.length === 1")
+    page.locator("[data-queue-remove]").evaluate("(button) => button.click()")  # its first second is hidden
+    expect(page.locator(".toast")).to_have_text("That change is no longer waiting.")
+    expect(page.locator("[data-queue-remove]")).to_have_count(0)
 
 
 def test_undo_while_a_hanging_send_fails_takes_the_write_back(page, site):
@@ -368,7 +414,7 @@ def test_undo_while_a_hanging_send_fails_takes_the_write_back(page, site):
     }""")
     wait_until(lambda: site.amounts() == [5])
     page.evaluate("async () => { window.undoing = window.queue.undo((await window.queue.list())[0].id); }")
-    page.wait_for_timeout(200)
+    wait_for_waiting_tap(page)
     site.hold.set()
     assert page.evaluate("window.undoing") is True
     assert page.evaluate("window.adding.then((r) => r.status)") in ("removed", "queued")  # never "sent"
@@ -413,7 +459,7 @@ def test_what_an_undo_during_a_failing_send_leaves_is_sent_and_compares_with_bot
     }""")
     wait_until(lambda: site.amounts() == [9])
     page.evaluate("async () => { window.undoing = window.queue.undo((await window.queue.list())[0].id); }")
-    page.wait_for_timeout(200)
+    wait_for_waiting_tap(page)
     site.hold.set()
     assert page.evaluate("window.undoing") is True
     wait_until(lambda: not entries(page))
@@ -499,6 +545,106 @@ def test_flush_during_a_send_that_finds_the_login_expired_tries_again(page, site
     assert page.evaluate("window.flushing") is True
     assert site.amounts() == [5, 5]
     expect(toast(page)).to_have_count(0)
+
+
+def remove_button(page, key="a"):
+    return page.get_by_role("button", name=f"Remove queued change: Row {key}")
+
+
+def test_a_redrawn_mark_takes_the_focus_back(context, page):
+    context.set_offline(True)
+    add(page, 5)
+    remove_button(page).focus()
+    page.evaluate("window.before = document.activeElement")
+    add(page, 7, key="b")  # every mark is cleared and drawn again
+    expect(page.locator("#rows > div")).to_have_count(2)
+    assert page.evaluate("!window.before.isConnected")
+    expect(remove_button(page)).to_be_focused()
+
+
+def test_a_redraw_leaves_focus_that_is_elsewhere(context, page):
+    context.set_offline(True)
+    add(page, 5)
+    page.locator("#form").evaluate("(form) => form.innerHTML = '<input>'")
+    remove_button(page).focus()
+    page.locator("#form input").focus()
+    add(page, 7, key="b")
+    expect(page.locator("#rows > div")).to_have_count(2)
+    expect(page.locator("#form input")).to_be_focused()
+
+
+@pytest.mark.parametrize("acts", [False, True], ids=["waits", "moves-on"])
+def test_a_mark_drawn_again_after_a_swap_takes_the_focus_back_from_its_row(page, site, acts):
+    site.script = [(503, {})] * 20  # the write keeps waiting while the page stays online
+    add(page, 5)
+    page.add_script_tag(path=str(HTMX))
+    # The server renders the region without marks, and the first swap's repaint is held: it takes the focus.
+    page.route("**/rows", lambda route: route.fulfill(content_type="text/html", body='<div id="rows"></div>'))
+    remove_button(page).focus()
+    page.evaluate("""() => {
+        const hold = (event) => event.stopImmediatePropagation();
+        window.addEventListener('htmx:afterSettle', hold, {capture: true, once: true});
+    }""")
+    page.evaluate("htmx.ajax('GET', '/rows', {target: '#rows', swap: 'outerHTML'})")
+    expect(page.locator("#rows")).to_be_focused()
+    if acts:
+        page.keyboard.press("Shift")
+    add(page, 7, key="b")  # a later repaint draws the marks
+    expect(page.locator("#rows > div")).to_have_count(2)
+    expect(remove_button(page) if not acts else page.locator("#rows")).to_be_focused()
+
+
+def wait_for_waiting_tap(page):
+    """Until a tap on Remove (or an undo) waits for the pass that is sending its entry."""
+    # Not `wait_for_function`, which takes an async predicate's promise for a yes.
+    wait_until(lambda: page.evaluate("""async () => (await navigator.locks.query()).pending.some(
+        (lock) => lock.name === 'write-queue:test')"""))
+
+
+def press_remove(page, key="a"):
+    remove_button(page, key).focus()
+    page.keyboard.press("Enter")
+
+
+def test_removing_a_mark_focuses_the_neighbouring_row_then_the_list(context, page):
+    context.set_offline(True)
+    add(page, 5)
+    add(page, 7, key="b")
+    press_remove(page)
+    expect(page.locator("#rows > div")).to_have_count(1)
+    expect(page.locator("#row-b")).to_be_focused()
+    press_remove(page, "b")
+    expect(page.locator("#rows > div")).to_have_count(0)
+    expect(page.locator("#rows")).to_be_focused()
+
+
+@pytest.mark.parametrize("query", ["", "?keep"], ids=["gone", "kept-as-sent"])
+def test_a_focused_mark_that_is_sent_with_no_swap_leaves_its_row_focused(context, site, query):
+    page = open_page(context, site, query)
+    redraws(page, "fail")
+    context.set_offline(True)
+    add(page, 5)
+    remove_button(page).focus()
+    context.set_offline(False)
+    expect(remove_button(page)).to_have_count(0)
+    expect(page.locator("#row-a" if query else "#rows")).to_be_focused()
+
+
+def test_the_remove_button_keeps_the_focus_while_its_tap_waits(page, site):
+    site.script = ["hold"]
+    page.evaluate("() => { window.queue.add({kind: 'set', key: 'a', data: {amount: 5}, label: 'Row a'}); }")
+    expect(remove_button(page)).to_be_visible()
+    press_remove(page)
+    expect(remove_button(page)).to_have_attribute("aria-disabled", "true")
+    expect(remove_button(page)).to_be_focused()
+    page.keyboard.press("Enter")  # a second press while it waits does nothing
+    # `aria-disabled` comes first: an answer before the tap waits makes it "no longer waiting", not "already sent".
+    wait_for_waiting_tap(page)
+    site.gate.set()
+    expect(page.locator(".toast").filter(has_text="Already sent.")).to_be_visible()
+    expect(page.locator("#rows > div")).to_have_count(0)
+    expect(page.locator("#rows")).to_be_focused()
+    assert site.amounts() == [5]
 
 
 def mark_and_count_show_now(page, row_text):
@@ -1156,3 +1302,508 @@ def test_an_overtaken_parked_record_is_imported_without_retry(context, site, way
     page.reload()
     expect(toast(page)).to_contain_text("Refused then.")
     expect(page.get_by_role("button", name="Retry")).to_have_count(0)
+
+
+# --- keepSent: a sent entry stays on the page until a redraw shows it ---
+
+
+def rows(page):
+    return page.locator("#rows > div")
+
+
+def redraws(page, mode):
+    page.evaluate("(mode) => sessionStorage.setItem('redraw', mode)", mode)
+
+
+def sent_store(page):
+    return page.evaluate("""async () => {
+        if (!(await indexedDB.databases()).some((d) => d.name === 'test-queue-sent')) return null;
+        return new Promise((resolve) => {
+            const open = indexedDB.open('test-queue-sent');
+            open.onsuccess = () => {
+                const read = open.result.transaction('sent').objectStore('sent').getAll();
+                read.onsuccess = () => { open.result.close(); resolve(read.result.map((e) => e.data.amount)); };
+            };
+        });
+    }""")
+
+
+@pytest.fixture
+def keeper(context, site):
+    return open_page(context, site, "?keep")
+
+
+@pytest.mark.parametrize("failure", ["fail", "reject"])
+def test_a_sent_entry_stays_until_a_retried_redraw_succeeds(keeper, site, failure):
+    redraws(keeper, failure)
+    assert add(keeper, 5)["status"] == "sent"
+    expect(rows(keeper)).to_have_text("a 5 sent")
+    expect(keeper.locator(".queued-mark")).to_be_visible()
+    expect(remove_button(keeper)).to_have_count(0)
+    expect(keeper.locator("#queue-status")).to_be_hidden()
+    assert entries(keeper) == []
+    assert keeper.evaluate("() => window.queue.flush()") is True
+    redraws(keeper, "ok")
+    expect(rows(keeper)).to_have_count(0, timeout=15000)
+    wait_until(lambda: sent_store(keeper) == [])
+    assert site.amounts() == [5]
+
+
+def test_the_sent_mark_waits_for_a_redraw_to_fail(keeper):
+    redraws(keeper, "wait")
+    add(keeper, 5)
+    keeper.wait_for_function("() => window.redraws.length === 1")
+    expect(rows(keeper)).to_contain_text("a 5")
+    expect(keeper.locator(".queued-mark")).to_be_hidden()
+    keeper.evaluate("window.redraws[0](false)")
+    expect(keeper.locator(".queued-mark")).to_be_visible()
+
+
+def test_a_redraw_releases_only_what_was_sent_before_it_began(keeper):
+    redraws(keeper, "wait")
+    add(keeper, 5)
+    keeper.wait_for_function("() => window.redraws.length === 1")
+    add(keeper, 7, key="b")
+    expect(rows(keeper)).to_have_count(2)
+    assert keeper.evaluate("window.redraws.length") == 1  # one redraw at a time
+    keeper.evaluate("window.redraws[0](true)")
+    keeper.wait_for_function("() => window.redraws.length === 2")
+    expect(rows(keeper)).to_have_text(["b 7 sent"])
+
+
+def test_coming_back_online_tries_the_redraw_at_once(context, keeper):
+    redraws(keeper, "fail")
+    add(keeper, 5)
+    expect(keeper.locator(".queued-mark")).to_be_visible()
+    context.set_offline(True)
+    redraws(keeper, "ok")
+    context.set_offline(False)
+    expect(rows(keeper)).to_have_count(0, timeout=5000)
+
+
+def test_an_unrelated_swap_releases_nothing(keeper):
+    redraws(keeper, "fail")
+    add(keeper, 5)
+    expect(rows(keeper)).to_have_text("a 5 sent")
+    keeper.evaluate("document.dispatchEvent(new CustomEvent('htmx:afterSettle'))")
+    add(keeper, 7, key="b")
+    expect(rows(keeper)).to_have_text(["a 5 sent", "b 7 sent"])
+
+
+def test_a_repaint_during_a_pass_keeps_what_was_already_sent(context, keeper, site):
+    site.script = ["ok", "hold"]
+    context.set_offline(True)
+    add(keeper, 5)
+    add(keeper, 7, key="b")
+    context.set_offline(False)
+    wait_until(lambda: len(site.received) == 2)
+    keeper.evaluate("() => { window.queue.add({kind: 'set', key: 'c', data: {amount: 9}, label: 'Row c'}); }")
+    expect(rows(keeper)).to_have_count(3)
+    expect(rows(keeper).first).to_contain_text("a 5")
+    expect(remove_button(keeper)).to_have_count(0)
+    assert keeper.evaluate("window.synced") == []
+    site.gate.set()
+    expect(rows(keeper)).to_have_count(0)
+
+
+def test_what_a_pass_sent_before_the_connection_failed_stays(context, keeper, site):
+    site.script = ["ok", "drop"]
+    context.set_offline(True)
+    add(keeper, 5)
+    add(keeper, 7, key="b")
+    redraws(keeper, "fail")
+    context.set_offline(False)
+    expect(rows(keeper).first).to_have_text("a 5 sent")
+    expect(rows(keeper).nth(1)).to_contain_text("b 7 queued")
+
+
+def test_another_tab_keeps_a_sent_entry_until_its_own_redraw(context, site):
+    sender, other = open_page(context, site, "?keep"), open_page(context, site, "?keep")
+    set_hidden(other, True)  # so that only the first tab sends
+    redraws(other, "fail")
+    add(sender, 5)
+    expect(rows(other)).to_have_text("a 5 sent")
+    expect(rows(sender)).to_have_count(0)
+    # The first tab's redraw, and its release, say nothing about this page.
+    other.evaluate("() => window.queue.add({kind: 'set', key: 'b', data: {amount: 7}, label: 'Row b'})")
+    expect(rows(other).first).to_have_text("a 5 sent")
+
+
+def test_a_later_write_under_the_key_takes_the_sent_ones_place(context, keeper, site):
+    redraws(keeper, "fail")
+    add(keeper, 5)
+    expect(rows(keeper)).to_have_text("a 5 sent")
+    context.set_offline(True)
+    add(keeper, 7)
+    expect(rows(keeper)).to_have_count(1)
+    expect(rows(keeper)).to_contain_text("a 7 queued")
+    remove_button(keeper).click()  # taken back: the server still holds the first one
+    expect(rows(keeper)).to_have_text("a 5 sent")
+    add(keeper, 9)
+    context.set_offline(False)
+    wait_until(lambda: not entries(keeper))
+    expect(rows(keeper)).to_have_text("a 9 sent")
+    wait_until(lambda: sent_store(keeper) == [9])
+
+
+def test_the_app_releases_what_is_held_after_its_own_swap(keeper):
+    redraws(keeper, "fail")
+    add(keeper, 5)
+    expect(rows(keeper)).to_have_text("a 5 sent")
+    keeper.evaluate("() => window.queue.shown()")
+    expect(rows(keeper)).to_have_count(0)
+    assert sent_store(keeper) == []
+
+
+def test_a_sent_entry_survives_a_reload_and_still_counts_as_seen(context, keeper, site):
+    redraws(keeper, "fail")
+    add(keeper, 5)
+    expect(rows(keeper)).to_have_text("a 5 sent")
+    keeper.reload()
+    expect(rows(keeper)).to_have_text("a 5 sent")
+    expect(keeper.locator(".queued-mark")).to_be_visible()
+    wait_until(lambda: keeper.evaluate("window.refreshed") == 1)
+    context.set_offline(True)
+    add(keeper, 7)  # the page the user looks at may show 5
+    assert entries(keeper)[0]["seen"] == [1, 5]
+    remove_button(keeper).click()
+    wait_until(lambda: not entries(keeper))
+    context.set_offline(False)
+    redraws(keeper, "ok")
+    keeper.reload()
+    expect(rows(keeper)).to_have_count(0)
+    wait_until(lambda: sent_store(keeper) == [])
+    assert site.amounts() == [5]
+
+
+def test_without_keep_sent_a_failed_redraw_leaves_the_page_as_before(page):
+    redraws(page, "fail")
+    add(page, 5)
+    wait_until(lambda: page.evaluate("window.synced") == [5])
+    expect(rows(page)).to_have_count(0)
+    assert sent_store(page) is None
+
+
+def test_keep_sent_needs_a_refresh(keeper):
+    message = keeper.evaluate("""() => {
+        try { writeQueue.create({name: 'other', kinds: {}, keepSent: true}); } catch (error) { return error.message; }
+    }""")
+    assert "refresh" in message
+
+
+# A write waiting in the queue's database, as 0.12.0 to 0.14.0 store it.
+OLDER_ENTRY = """() => new Promise((resolve) => {
+    const open = indexedDB.open('test-queue', 1);
+    open.onsuccess = () => {
+        const tx = open.result.transaction('entries', 'readwrite');
+        tx.objectStore('entries').put({id: 'old-id', kind: 'set', key: 'a', data: {amount: 5}, seen: [1],
+            label: 'Row a', queued_at: 1, queued_on: '2026-01-01', seq: 1, claimed: false, attempted: false});
+        tx.oncomplete = () => { open.result.close(); resolve(); };
+    };
+})"""
+
+
+def test_keep_sent_over_a_waiting_queue_leaves_older_tabs_working(context, site):
+    # A tab without the option holds the queue's database open, as one still on an older release does.
+    older = open_page(context, site)
+    set_hidden(older, True)
+    older.evaluate(OLDER_ENTRY)
+    keeper = context.new_page()
+    keeper.goto(f"{site.url}/static/css/foundation.css")
+    keeper.evaluate("() => sessionStorage.setItem('redraw', 'fail')")
+    keeper.goto(f"{site.url}/?keep")
+    expect(rows(keeper)).to_have_text("a 5 sent")
+    assert [p["client_id"] for p in site.received] == ["old-id"]
+    versions = "async () => Object.fromEntries((await indexedDB.databases()).map((d) => [d.name, d.version]))"
+    assert keeper.evaluate(versions)["test-queue"] == 1
+    assert add(older, 7, key="b")["status"] == "queued"
+    assert [e["key"] for e in entries(older)] == ["b"]
+
+
+def test_a_failed_htmx_refetch_keeps_the_sent_entry(context, site):
+    """The README's `refresh`: htmx.ajax resolves on an error answer too, so this request's swap is what counts."""
+    page = open_page(context, site, "?keep")
+    page.add_script_tag(path=str(HTMX))
+    answers = [(500, {}), (422, {"X-UI-Partial": "1"}), (200, {})]
+    fetched = []
+
+    def serve(route):
+        status, headers = answers[min(len(fetched), len(answers) - 1)]
+        fetched.append(status)
+        saved = "saved" if status == 200 else "an error"
+        route.fulfill(status=status, headers=headers, content_type="text/html", body=f'<ul id="list"><li>{saved}</li></ul>')
+
+    page.route("**/list", serve)
+    page.evaluate("""() => {
+        document.body.insertAdjacentHTML('beforeend', '<ul id="list"></ul>');
+        const refresh = () => window.ui.refetch('/list', {target: '#list', swap: 'outerHTML'});
+        window.htmxQueue = writeQueue.create({
+            name: 'htmx', keepSent: true, refresh, synced: refresh,
+            kinds: {set: {url: '/api/set', body: (e) => ({amount: e.data.amount})}},
+            paint: (entries) => { window.sent = entries.filter((e) => e.sent).map((e) => [e.data.amount, e.stale]); },
+        });
+    }""")
+    page.evaluate("() => window.htmxQueue.add({kind: 'set', key: 'x', data: {amount: 3}, label: 'X'})")
+    page.wait_for_function("() => window.sent?.[0]?.[1] === true")
+    online = "window.dispatchEvent(new Event('online'))"
+    page.evaluate(online)
+    expect(page.locator("#list")).to_have_text("an error")  # an error partial is swapped in, and is not the list
+    page.wait_for_timeout(300)
+    assert page.evaluate("window.sent") == [[3, True]]
+    # Not while the user is typing in the region.
+    page.locator("#list").evaluate("(list) => list.insertAdjacentHTML('beforeend', '<input>')")
+    page.locator("#list input").fill("half")
+    page.evaluate(online)
+    page.wait_for_timeout(300)
+    assert fetched == [500, 422]
+    page.locator("#list input").evaluate("(input) => input.remove()")
+    page.evaluate(online)
+    expect(page.locator("#list")).to_have_text("saved")
+    page.wait_for_function("() => window.sent.length === 0")
+
+
+@pytest.mark.parametrize("opted_out", ["#list", "#list select"], ids=["region", "control"])
+def test_a_refetch_leaves_the_region_alone_when_the_answer_must_not_replace_it(context, site, opted_out):
+    page = open_page(context, site)
+    page.add_script_tag(path=str(HTMX))
+    page.evaluate("""() => document.body.insertAdjacentHTML('beforeend',
+        '<div id="list"><input><select><option>A</option><option>B</option></select></div>')""")
+    out = []
+    page.route("**/list", lambda route: out.append(route))
+    start = "(url) => { window.answer = window.ui.refetch(url, {target: '#list', swap: 'outerHTML'}); }"
+
+    def answer():
+        wait_until(lambda: page.evaluate("1") and out)  # evaluate lets the route handler run
+        out.pop().fulfill(content_type="text/html", body='<div id="list">saved</div>')
+
+    page.evaluate(start, "/list")
+    page.locator("#list input").fill("half")  # begun while the request is out
+    answer()
+    assert page.evaluate("window.answer") is False
+    expect(page.locator("#list input")).to_have_value("half")
+    page.locator("#list input").fill("")
+    page.locator("#list input").blur()
+    page.evaluate(start, "/moved")  # redirected, as an expired login answers
+    assert page.evaluate("window.answer") is False
+    expect(page.locator("#list input")).to_have_count(1)
+    # A select that saved itself without htmx reads as input until its region is rendered again, or it opts out.
+    page.select_option("#list select", "B")
+    page.evaluate(start, "/list")
+    assert page.evaluate("window.answer") is False and not out
+    page.locator(opted_out).evaluate("(node) => node.dataset.pollGuard = 'off'")
+    page.evaluate(start, "/list")
+    answer()
+    assert page.evaluate("window.answer") is True
+    expect(page.locator("#list")).to_have_text("saved")
+
+
+def test_a_late_answer_releases_only_the_kinds_it_names(keeper):
+    keeper.clock.install()
+    redraws(keeper, "wait")
+    add(keeper, 5)
+    keeper.wait_for_function("() => window.redraws.length === 1")
+    add_other(keeper, 7)
+    keeper.clock.run_for(10000)
+    keeper.wait_for_function("() => window.redraws.length >= 2")  # the first one timed out
+    keeper.evaluate("window.redraws[0](['set', 'other'])")  # what was sent after it began stays
+    expect(rows(keeper)).to_have_text(["o 7 sent"])
+
+
+def test_a_redraw_that_hangs_counts_as_failed_and_a_late_success_releases(keeper):
+    redraws(keeper, "wait")
+    add(keeper, 5)
+    keeper.wait_for_function("() => window.redraws.length === 1")
+    expect(keeper.locator(".queued-mark")).to_be_visible(timeout=15000)
+    keeper.evaluate("window.redraws[0](true)")
+    expect(rows(keeper)).to_have_count(0)
+
+
+def test_a_release_keeps_what_was_sent_after_the_apps_own_request_began(keeper):
+    redraws(keeper, "fail")
+    add(keeper, 5)
+    began = keeper.evaluate("Date.now()")
+    keeper.wait_for_timeout(5)
+    add(keeper, 7, key="b")
+    keeper.evaluate("(began) => window.queue.shown(began)", began)
+    expect(rows(keeper)).to_have_text(["b 7 sent"])
+
+
+def add_other(page, amount, key="o"):
+    return page.evaluate("""([amount, key]) =>
+        window.queue.add({kind: 'other', key, data: {amount}, label: `Row ${key}`})""", [amount, key])
+
+
+def test_a_redraw_releases_only_the_kinds_it_names(keeper):
+    redraws(keeper, "fail")
+    add(keeper, 5)
+    add_other(keeper, 7)
+    expect(rows(keeper)).to_have_text(["a 5 sent", "o 7 sent"])
+    redraws(keeper, '["set"]')
+    expect(rows(keeper)).to_have_text(["o 7 sent"], timeout=15000)
+    wait_until(lambda: sent_store(keeper) == [7])
+    # What a redraw leaves out stays on the device for the page loaded next.
+    redraws(keeper, "[]")
+    keeper.reload()
+    expect(rows(keeper)).to_have_text(["o 7 sent"])
+
+
+@pytest.mark.parametrize("answer", ["[]", '["set"]'])
+def test_the_timer_stops_for_a_kind_that_redraws_keep_leaving_out(context, keeper, answer):
+    keeper.clock.install()
+    redraws(keeper, answer)
+    add_other(keeper, 7)
+    expect(keeper.locator(".queued-mark")).to_be_visible()
+    for _ in range(5):
+        keeper.clock.run_for(10000)
+    assert keeper.evaluate("window.refreshed") == 2  # after the send's own redraw, which was the first of three
+    # A return to the screen and coming back online still try.
+    redraws(keeper, '["other"]')
+    context.set_offline(True)
+    context.set_offline(False)
+    expect(rows(keeper)).to_have_count(0)
+
+
+def test_answers_too_late_for_the_timeout_count_toward_the_timers_stop(keeper):
+    keeper.clock.install()
+    redraws(keeper, "slow")
+    add_other(keeper, 7)
+
+    def run(steps):
+        for _ in range(steps):
+            keeper.clock.run_for(2000)
+            keeper.wait_for_timeout(20)  # the store's work is not on the page's clock
+
+    run(40)
+    calls = keeper.evaluate("window.refreshed")
+    assert 1 <= calls <= 4
+    run(20)
+    assert keeper.evaluate("window.refreshed") == calls
+
+
+def test_a_failed_redraw_is_tried_again_without_end(keeper):
+    keeper.clock.install()
+    redraws(keeper, "fail")
+    add_other(keeper, 7)
+    expect(keeper.locator(".queued-mark")).to_be_visible()
+    for tries in range(1, 6):
+        keeper.clock.run_for(10000)
+        keeper.wait_for_function("(tries) => window.refreshed === tries", arg=tries)
+
+
+def test_the_app_releases_only_the_kinds_it_names(keeper):
+    redraws(keeper, "fail")
+    add(keeper, 5)
+    add_other(keeper, 7)
+    keeper.evaluate("() => window.queue.shown(undefined, false)")
+    expect(rows(keeper)).to_have_count(2)
+    keeper.evaluate("() => window.queue.shown(Date.now(), ['other'])")
+    expect(rows(keeper)).to_have_text(["a 5 sent"])
+    assert sent_store(keeper) == [5]
+
+
+def loads(page):
+    return int(page.evaluate("sessionStorage.getItem('loads')"))
+
+
+def test_a_reloading_refresh_reloads_once_and_keeps_the_kinds_it_leaves_out(keeper):
+    redraws(keeper, "fail")
+    add(keeper, 5)
+    add_other(keeper, 7)
+    expect(rows(keeper)).to_have_text(["a 5 sent", "o 7 sent"])
+    redraws(keeper, "reload")
+    keeper.evaluate("window.dispatchEvent(new Event('online'))")
+    keeper.wait_for_function("() => sessionStorage.getItem('loads') === '2'")
+    expect(rows(keeper)).to_have_text(["o 7 sent"])
+    keeper.wait_for_timeout(1000)
+    assert loads(keeper) == 2
+    assert sent_store(keeper) == [7]
+
+
+def test_a_reloading_refresh_does_not_loop_over_a_write_that_cannot_be_sent(keeper, site):
+    redraws(keeper, "[]")
+    add_other(keeper, 7)
+    site.script = [(500, {})] * 50
+    add(keeper, 5)
+    redraws(keeper, "reload")
+    keeper.reload()
+    expect(rows(keeper)).to_have_count(2)
+    keeper.wait_for_timeout(1000)
+    assert loads(keeper) == 2
+
+
+def test_a_reloading_refresh_still_reloads_after_a_refusal(keeper, site):
+    """Of a kind the page doesn't show, with only such kinds held."""
+    redraws(keeper, "[]")
+    add_other(keeper, 7)
+    redraws(keeper, "reload")
+    site.script = [(409, REFUSAL)]
+    keeper.evaluate("() => { window.queue.add({kind: 'other', key: 'p', data: {amount: 8}, label: 'Row p'}); }")
+    keeper.wait_for_function("() => sessionStorage.getItem('loads') === '2'")
+    expect(toast(keeper)).to_contain_text("Row p was not saved.")
+    keeper.wait_for_timeout(1000)
+    assert loads(keeper) == 2
+
+
+def with_htmx(context, site, body, query=""):
+    page = open_page(context, site, query)
+    page.add_script_tag(path=str(HTMX))
+    page.evaluate("(body) => document.body.insertAdjacentHTML('beforeend', body)", body)
+    return page
+
+
+def test_a_page_without_the_region_does_not_release(context, site):
+    """The page that shows the entry may be opened from an offline copy."""
+    page = with_htmx(context, site, "")
+    assert page.evaluate("() => window.ui.refetch('/list', {target: '#list'})") is False
+
+
+def test_refetches_asked_for_together_each_redraw_their_region(context, site):
+    """Two regions in one `refresh`, or two queues on one page: htmx itself would put the second off."""
+    page = with_htmx(context, site, '<p id="one"></p><p id="two"></p>')
+    page.route("**/part/*", lambda route: route.fulfill(content_type="text/html", body=route.request.url[-3:]))
+    page.evaluate("""() => { window.limits = [];
+        document.addEventListener('htmx:beforeRequest', (e) => limits.push(e.detail.xhr.timeout)); }""")
+    assert page.evaluate("""() => Promise.all(['one', 'two'].map((name) =>
+        window.ui.refetch(`/part/${name}`, {target: `#${name}`})))""") == [True, True]
+    expect(page.locator("#one")).to_have_text("one")
+    expect(page.locator("#two")).to_have_text("two")
+    assert page.evaluate("limits") == [30000, 30000]  # a dead connection does not hold up the next try
+
+
+def test_a_refetch_does_not_displace_the_pages_own_requests(context, site):
+    page = with_htmx(context, site, '<p id="list"></p>')
+    out = []
+    page.route("**/act/*", lambda route: out.append(route))
+    page.evaluate("""() => { for (const n of [1, 2]) htmx.ajax('GET', `/act/${n}`, {target: '#list', swap: 'none'}); }""")
+    assert page.evaluate("() => window.ui.refetch('/list', {target: '#list'})") is False
+    for name in ["1", "2"]:  # the second waits in htmx's queue for the first
+        wait_until(lambda: page.evaluate("1") and out)
+        route = out.pop()
+        assert route.request.url.endswith(name)
+        route.fulfill(content_type="text/html", body="")
+
+
+BROKEN_SENT_STORE = {
+    # A real open throws or fails where storage is refused; it waits without end behind a delete a frozen tab blocks.
+    "throws": "throw new DOMException('refused', 'UnknownError')",
+    "hangs": "return {}",
+}
+
+
+@pytest.mark.parametrize("way", BROKEN_SENT_STORE)
+def test_a_sent_store_that_does_not_open_costs_no_write(context, site, way):
+    context.add_init_script("""
+        const open = IDBFactory.prototype.open;
+        IDBFactory.prototype.open = function (name, ...rest) {
+            if (name.endsWith('-queue-sent')) { %s; }
+            return open.call(this, name, ...rest);
+        };""" % BROKEN_SENT_STORE[way])
+    page = open_page(context, site, "?keep")
+    redraws(page, "fail")
+    page.evaluate("() => { window.queue.add({kind: 'set', key: 'a', data: {amount: 5}, label: 'Row a'}); }")
+    expect(rows(page)).to_have_text("a 5 sent", timeout=15000)
+    assert site.amounts() == [5]
+    assert entries(page) == []
+    redraws(page, "ok")
+    page.evaluate("window.dispatchEvent(new Event('online'))")
+    expect(rows(page)).to_have_count(0, timeout=15000)

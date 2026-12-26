@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.15.0 - 2026-12-26
+
+- `write-queue.js`: new opt-in `keepSent: true`: a sent entry stays on the page, marked "sent", until a redraw of the page succeeds, so a failed refetch no longer makes it vanish. New `queue.shown(since, kinds)` and `window.ui.refetch(url, context)`. To adopt it, see README, "Keeping a sent entry on the page".
+- `ui.js`: a background refresh now also waits for a changed `select`, and for a changed checkbox or radio in a form with a submit button. If your own script saves or sets such a field without a new render, put `data-poll-guard="off"` on it, or the refresh stays held back.
+- `ui.js`: focus is kept after a dropdown menu action, when a "queued" mark is drawn again and when it goes; new `window.ui.keepFocus(change)` does the same for a page's own change.
+- `write-queue.js`: Remove on an entry that was already sent now says so instead of doing nothing.
+
 ## v0.14.0 - 2026-12-25
 
 - `write-queue.js`: `add()` takes `waiting` (and `undo`) and shows the "It will sync when connected." toast itself; new `queue.refused()`, also passed to `paint`; Retry, Discard and a `replaces` drop repaint the other open tabs.
