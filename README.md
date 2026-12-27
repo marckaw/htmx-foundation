@@ -6,7 +6,7 @@ CSS, JavaScript and Jinja components for server-rendered web apps built on FastA
 It gives a small family of apps one look and one set of interaction rules without a front-end build: a page shell with a
 navigation drawer, a token-based stylesheet, Jinja macros for the common controls, and a few dependency-free scripts that
 make HTMX pages behave well on a phone (scroll position kept across swaps and page trips, focus restored, toasts, a
-reload after a long absence, outbox scheduling for offline writes). Your app keeps its own palette, layouts and worker.
+reload after a long absence, saving on a poor connection). Your app keeps its own palette, layouts and worker.
 
 The package serves the files itself, so upgrading is a version bump, and a command checks that your service worker
 still matches.
@@ -159,7 +159,8 @@ All are dependency-free and use delegated events, so HTMX-replaced fragments nee
     the page's own script moved it elsewhere first.
   - Toasts: `window.ui.notify(message, {error, undo})`, or a response header `HX-Trigger: {"notify": "Saved"}` (or
     `{"notify": {"value": "Approved", "undo": "/path"}}`; Undo POSTs the path through htmx). Confirmations fade after
-    4s; errors stay until dismissed or a later request succeeds. While the on-screen keyboard is up, the toast sits above it.
+    4s; errors stay until dismissed or a later request succeeds. `sticky: true` keeps a toast (a confirmation then neither
+    fades nor gives way to the next one); `close: false` leaves out the x. While the on-screen keyboard is up, the toast sits above it.
     A long message scrolls inside its toast, so the buttons stay on screen; where they would squeeze the text, they sit
     below it. A stack of toasts taller than the screen scrolls too.
   - Request feedback: pending state on the triggering control; 4xx responses are not swapped unless the server sets
@@ -178,8 +179,13 @@ All are dependency-free and use delegated events, so HTMX-replaced fragments nee
     `summary` without any of these by its `aria-label` or text, if only one in the row has it. Give every
     row, and any element with an `id` around a control, an `id` that stays the same across renders: a row without one
     lets a shared key find another row's control.
-  - `window.ui.refetch(url, context)`: the page's own refetch of a region, which says whether it redrew ("Keeping a sent
-    entry on the page", below). `window.ui.keepFocus(change)`: runs a change of the page's own under the focus rule above.
+  - `window.ui.refetch(url, context)`: the page's own refetch of the region `context.target` (`htmx.ajax`'s context),
+    which resolves true when it redrew. It holds back while the user has input in the region, as a poll does. With
+    `wait: true` it tries again when the user leaves a field, opens or closes a section, another request ends or the app
+    comes back, until it has redrawn once: what an app calls after a save.
+  - `window.ui.keepFocus(change)`: runs a change of the page's own under the focus rule above.
+  - Connection check before every plain `POST` form and every htmx request other than GET that the user starts
+    ("Saving", below).
   - Poll guard: a background refresh (`hx-trigger="every 30s"` or `app:visible from:body`, GET only) is skipped while its
     target holds a focused text field, a `[data-editing]` region or unsent input (a changed text box or `select`,
     or a changed checkbox or radio in a form with a submit button). A `select` or box that htmx has sent holds nothing
@@ -209,111 +215,95 @@ All are dependency-free and use delegated events, so HTMX-replaced fragments nee
 - **`carousel.js`**: the counter, previous and next buttons, thumbnails and the lightbox dialog for `carousel` markup. A
   caption block rendered by `carousel_slide` sits in a `<template>`; listen for `carousel:info` on the dialog to adjust it.
 - **`pwa-register.js`**: registers `/sw.js` (your worker, served from the site root) and asks the active worker to claim an uncontrolled page (`pwa:claim`). `warmPages(urls)` asks the worker to keep pages for offline use; `keepPages(urls)` does so after load at most hourly and for each new worker (PWA rules, 4).
-- **`outbox-sync.js`**: `outboxSync.create({name, flush, pending, onLoginExpired})` schedules replays of queued offline
-  writes: serialized passes, retries at 5/10/20/30 s, pauses while hidden or logged out, a 10 s POST deadline
-  (`outboxSync.postWithDeadline`). `request({hidden: true})` runs one pass on a page being hidden (`pass.hidden` is
-  true: send with `keepalive`). `write-queue.js` is built on it. Create it at or after `DOMContentLoaded`: the script
-  is deferred.
-- **`write-queue.js`**: the offline write queue (below).
+- **`saving.js`**: keeps what the user typed or tapped when the connection is poor ("Saving", below).
 - **`sw-pages.js`**: not a page script: your service worker loads it for its page path (PWA rules, 4).
 
-## Offline write queue
+## Saving
 
-`write-queue.js` stores a write in IndexedDB first, even when the server is reachable, then sends it as JSON. Create it at or after `DOMContentLoaded`:
+What a save does when the server can't be reached: retry while the page is open, then say "Not saved" and leave it to
+the user. Nothing is sent in the background, and after the retry nothing is sent without a press. Typed text is kept in
+IndexedDB (database `saving`) until it is saved, refused or discarded. The times are `saving.limits` (`saving.js`): one
+attempt, the pause between attempts, the time after which no attempt starts, the delay before "Connecting...", and the
+longest wait for the device's store.
 
 ```js
-const queue = writeQueue.create({
-  name: "shop",                       // database "shop-queue"
-  kinds: {
-    price: {
-      url: "/api/price",
-      body: (entry) => ({item: entry.data.item, cents: entry.data.cents, seen: entry.seen}),
-      value: (entry) => entry.data.cents,              // optional: what `seen` compares
-      typed: (entry) => `$${entry.data.cents / 100}`,  // optional: what the refusal toast says was entered
-      undone: (entry) => null,                         // optional: {data, label} that stays queued after an undo
-      replaces: false,                                 // optional: each write holds the whole record (below)
-    },
-  },
-  paint: (entries, refused) => {},    // draw every queued mark, and any for refused writes
-  synced: (results) => {},            // [{entry, body}] after a pass that sent something; may return a promise
-  refresh: () => {},                  // optional: refetch (as `app:refetch`, see `ui.js`) after a refusal or a send by another tab; on removing an attempted entry (default reload)
-  statusNote: "Totals don't include them.",            // optional, appended to the count line
-  keepSent: false,                    // optional: a sent entry stays on the page until a redraw shows it (below)
-  legacy: [{database: "shop-outbox", queue: "writes", parked: "failed", keepDatabase: false,
-            convert: (record, {parked}) => ({kind: "price", data: {}, label: "..."})}],
+saving.form(form, {
+  key: "txn",                               // one unsaved entry per key on this device
+  url: "/api/txn",
+  body: (form) => ({cents: 450}),           // or null: the app has shown what is wrong with the input
+  label: (body) => "Coffee $4.50",
+  adds: true,                               // the server adds a row (default); false: it overwrites one value
+  saved: (answer, body) => {},              // toast, redraw
+  refused: (error, body) => {},             // the server said no: redraw what it judged by
+  discarded: (body) => {},                  // the entry is gone unsaved: reset, redraw
 });
-const adding = queue.add({kind: "price", key: "item:7", data: {item: 7, cents: 250}, seen: [200], label: "Milk"});
-await adding.stored;      // the device holds it (false: it could not); a page may navigate now
-await adding;             // {status, ...}, after the send
-await queue.undo(id);     // the user's Undo or Remove: waits for a send in progress, says when it is too late
-await queue.remove(id);   // without waiting or messages; false when it is being sent or is gone
-await queue.list();       // waiting entries, oldest first
-await queue.refused();    // parked entries, oldest first
-await queue.flush();      // tries again, also after a login pause; true when nothing is left waiting
-await queue.shown(since, kinds); // with keepSent: the app redrew the page itself (below)
+saving.tap({key, url, body, label, from, to, paint: (state) => {}, saved, refused});
+saving.send({key, url, body, label, fields, adds, notice, keepalive,           // for input outside a <form>
+             saved, refused, discarded});
+await saving.unsaved(prefix, place);        // the unsaved entries, for an app that refills its own boxes
+await saving.idle();                        // true when nothing is being sent and nothing has failed
+saving.refresh = () => {};                  // the app's redraw of what a lost answer may have changed
 ```
 
-- **Entries** are `{id, kind, key, data, seen, label, queued_at, queued_on, waiting_since, seq, claimed, attempted}`. `id` is new on every `add` and is sent as `client_id` (a `body` that returns its own `client_id` overrides it). One entry waits per `key`; a new one replaces it and goes to the end. `queued_on` is the device's date. `queued_at` is when the write was made (Retry and Keep mine keep it; what an Undo leaves is a new write); `waiting_since` is when its key began to wait, which a replacement keeps (an entry stored by 0.12.0 or imported from a legacy store may lack it).
-- **`add`** resolves `{status, body, error, code}` with `status` `sent`, `queued`, `refused`, `removed` (taken back while `add` waited) or `failed` (not stored; the queue shows the message, the app puts the page back). `waiting` asks for the "will sync" toast (below), and `undo` replaces its Undo action. `urgent: true` sends from a page being hidden. `form`: while that element is connected, a refusal is returned and the entry dropped; without it the entry is parked.
-- **`add(...).stored`** resolves true once the write's transaction has committed, false when the device could not store it; it never rejects. Use it when the page must leave right after a write: `add` itself waits for the send, up to the POST deadline (`outboxSync.POST_DEADLINE`). The property is on the promise `add` returns, so it is lost when an `async` wrapper returns that promise: read it from what `add` returned.
-- **`waiting`** is what happened, as a sentence (`"Skipped."`). A write still waiting after the show delay (`SHOW_AFTER`), or known to be queued sooner, gets a toast: that sentence plus "It will sync when connected.", or "It will sync after you log in." while logged out, with Undo. It is skipped while a confirmation made since the write is showing: that one keeps its Undo, and the write its "queued" mark's Remove. Undo calls `queue.undo(entry.id)`; pass `undo: (entry) => ...` when taking the write back needs more. The queue closes the toast, in every tab, once the entry stops waiting: sent, refused, replaced or taken back.
-- **Refused entries** (`queue.refused()`, and `paint`'s second argument) are entries with what the server answered: `error`, `retry`, `code`, `current`; `superseded: true` once a later write under the key has overtaken one. Use them to give a way back to a refused write; the toast still offers Retry and Discard.
-- **`replaces`** is for a kind whose every write is a full snapshot of its record. A new `add` under a key then deletes that key's parked entries, in the transaction that stores it, instead of leaving them with Discard only, and their toast closes or shows the next one. Without it they stay.
-- **`seen`** is a list of the values the user was looking at. A replaced entry hands its own on, plus its `value` if it may have reached the server. The value the server last took under the key is added too, since the page may not show it yet.
-- **`undone`** runs when the user takes an entry back (`queue.undo` or the Remove button; `queue.remove` never calls it). Return `{data, label}` to keep a part of it waiting under the same kind and key, such as an amount typed before an action that used it, or null to keep nothing.
-- **Answers:** a 2xx with JSON `ok: true` removes the entry. 401 or a redirect pauses for login. 408, 429, 5xx, a network error, the POST deadline and any other answer keep it. Any other 4xx parks it: answer `{ok: false, error, code, current, retry}`, `error` a full sentence, `retry: false` when a resend cannot succeed, `code: "changed"` with `current` for a conflict (the toast's Retry then reads "Keep mine" and resends with `seen: [current]`).
-- **The server** records each `client_id` once, in the same transaction as the change (Base's `applied_writes` module).
-- **`paint`** runs on load, after each htmx settle and after every add, remove, sync, park, Retry and Discard. Another tab's sends, parks, Retry, Discard and `replaces` drops repaint this one; its adds and removes show once something is sent. First clear every mark it made, then draw the current ones; never overwrite a focused field. `writeQueue.badge(entry)` returns the "queued" badge with its Remove button, hidden until the key has waited `SHOW_AFTER`; the queue handles the tap, and a focused Remove button keeps the focus when its mark is drawn again. When the mark goes, its row takes the focus, or the neighbouring row, so give a row with a mark an `id`.
-- The shell's `#queue-status` line counts what is waiting. A page without the shell adds `<p id="queue-status" class="queue-status" role="status" hidden></p>`.
-- **Legacy:** old entries are imported before the first send, oldest first by `seq`, else `queuedAt` or `queued_at` (a number or an ISO string; `convert` may return `queued_at` as either), under key `<kind>:<id>`, keep their id as `client_id` (`convert` may return `id`), and the old database is deleted once empty unless `keepDatabase`. An import never overwrites a later entry: when the queue already holds one under the same key (a parked one: the same id) with a later `queued_at`, the old record is deleted without being written. Equal times write. A `convert` that returns no `queued_at` counts as 0, so it loses to any entry that has a time: return it. For a kind that `replaces`, a later entry under the key, waiting or parked, wins either way, and earlier parked ones go; for others, a parked one that a later write has overtaken gets no Retry. The old store must hold plain JSON data. An old record is deleted only while it is still what was read: one that an old tab saved again meanwhile is imported too. `convert` can run more than once for a key. Set `keepDatabase` when the app's old code has no `onversionchange` handler that closes its connection: a tab still running it would block the delete, then lose what it queued meanwhile.
-- Entries send only while the app is open, or once as it goes to the background.
+- **The server** takes the body as JSON with a `client_id` and answers 2xx `{"ok": true}`. A repeat of an id must
+  change nothing. A 4xx with `{"error": "..."}` is a refusal: the message is shown and the entry forgotten. A 401 or a
+  redirect to `/login` reads "you're logged out", with a "Log in" that returns to the page (a link in a form's message,
+  a button in a toast). Everything else is tried again.
+- **`adds: true`:** the body is built once, at the press, and Try again sends that id and body; from "Connecting..."
+  on the fields are locked. **`adds: false`:** the fields stay open, and Try again sends what they hold then, with a new
+  id if that differs. After a save only fields that still hold what was sent are cleared. While an added entry is
+  unsaved, another press or `send` under its key tries that one again: it never sends a second.
+- **Callbacks** also run for a "Try again", whose result nothing else reports. `saved` runs once the server has taken
+  the entry; `refused` after the message stands and a tap has gone back. `discarded` runs after a confirmed Discard,
+  and when the entry went in another tab, or while the browser kept this page for Back (discarded, saved or refused
+  there, or replaced by a tap): it doesn't say which, so reset and redraw. The form may hold newer text by then: reset
+  a hidden input only when the form's fields are empty. The module clears or resets a form's own fields, never a box outside a form or a hidden input:
+  those are the app's, in `saved` and `discarded`. A send that a newer one under its key replaced gets no callback.
+- **One key for a value and its taps** (an amount box and its row's buttons) keeps them from overlapping. A tap
+  replaces what is unsaved under the key: it is no longer remembered, and none of its callbacks run in this tab. A
+  `send` takes its key out of the failed taps that Try again would resend.
+- **The message** stands in the form, in its `[data-save-notice]`, else at its end. Without a form (`send` with no
+  `notice`, and every tap) it is a toast.
+- **Taps** are painted at once and go back when not saved; one toast covers all that failed. They are not remembered.
+  `paint` must find its row by id each time: it runs again after every htmx swap while the tap is being sent.
+- **The store:** an entry is on disk (`durability: "strict"`) before its first attempt goes out, and the reason before
+  "Not saved" shows, so both survive a force-stop. `localStorage` doesn't: it reaches the disk late. If the store
+  can't be opened or written, or takes longer than `limits.store`, the send goes ahead and the text stays on the open
+  page only; nothing says it is remembered.
+- **After a reload** `form` refills the fields and shows the message, and fires `saving:restored` (`detail`: the body)
+  on the form. This comes shortly after `form` returns, once the store has been read; a press before that waits for it.
+  Text typed meanwhile stays: the message then names the entry, and a press tries that one first. A box outside a form is the app's to refill: `unsaved(prefix, place)` calls `place(entry)`, which fills
+  the box and returns `{notice, saved, refused, discarded}` (and `body`, a function, where Try again should read the
+  box anew) to show the entry there. After a swap, entries this page holds are placed before the call returns; at a
+  page load they follow once the store has been read, so `place` must keep text typed in the box meanwhile. Every other page shows one line, with a link, in the shell's `#save-status`. A page without the shell adds `<p id="save-status" class="shell-note" role="status" hidden></p>`.
+- **`keepalive: true`** (a page being hidden) makes one attempt, at the same moment as the write to the store: the page
+  may not live long enough to wait for it.
+- **`refresh`** is called once, after a tap failed or an entry was discarded, at the next `online` event, return to the
+  app or successful send: the server may have saved what looked lost.
 
-### Keeping a sent entry on the page (`keepSent`)
+### Every other write
 
-Without `keepSent`, an entry leaves the queue, and `paint`, once the server has it: if the refetch then fails, the page shows neither the queued mark nor the saved row, which invites a second entry. With `keepSent: true` the queue holds every sent entry, edits included, until a redraw of the page succeeds. It then needs `refresh`, and these four things from the app:
+`ui.js` asks `GET /healthz` before a plain `POST` form is submitted and before an htmx request other than GET that the
+user starts, then sends it once, with the pressed button and its `formaction`. Each app serves `/healthz` without a
+login. Browser validation and `confirm` or `hx-confirm` come first. Without an answer the page stays as it is, with
+"Not saved" and Try again in the form's `[data-save-notice]`, else in a toast (also for a `saving.form` form, whose
+notice is its own). If a redraw took the
+form or button away meanwhile, a toast says it was not saved. The write itself is never repeated: it has no client id. `saving.*` sends, polls, `ui.refetch` and `/login` are not checked.
 
-1. **`synced` and `refresh` say whether the page was redrawn.** Return, or resolve, `false`, or reject, when it was not: nothing is released. An array names the kinds the page redrew, and releases only those. Anything else, also returning nothing, releases every kind, so both must pass on their refetch's result. A release reaches what had been sent when the call began. Without `synced`, `refresh` runs after a send. They run one at a time, and one that takes `REDRAW_EVERY` counts as failed. For a region htmx redraws, `window.ui.refetch(url, context)` (`htmx.ajax`'s context, with a `target` selector) does this: it resolves true only when its own request's 200 answer was swapped in (`htmx.ajax` also resolves on an error answer). It resolves false, and swaps nothing, for a redirected answer (a login page) and while the user has input in the region (the poll guard's rule, `ui.js` above), also input begun while the request is out. A `select`, or a box in a form with a submit button, that saves itself through the queue reads as input until its region is rendered again, so its own save would hold the redraw back for good: put `data-poll-guard="off"` on that field. Refetches run one at a time, so one `refresh` may ask for several regions.
+A connection lost while a plain form's own POST is out is the worker's part (PWA rules, 4).
 
-   ```js
-   // "item": the kind #list shows. A page without #list redraws nothing ([]); a failed refetch stays false.
-   const refresh = async () => document.querySelector("#list")
-     ? (await window.ui.refetch("/list", {target: "#list", swap: "outerHTML"})) && ["item"] : [];
-   const queue = writeQueue.create({name: "shop", kinds, paint, synced: refresh, refresh, keepSent: true});
-   ```
+## Server answers
 
-   **Name the kinds when one queue's entries show on different pages.** A release also forgets the entry on the device, and the page that shows it may be opened from an offline copy: without names, one page's redraw makes another page's copy lose what it lacks. Name a kind only where its entries show, or where no page of the app shows them (`paint` draws nothing for it). A name covers every entry of the kind, so entries of one kind that show on different pages are still released together. A page that shows none returns `[]`, or `false`, never `true`. What an array leaves out stays held and says "sent"; after `LEFT_OUT_LIMIT` (`write-queue.js`) such answers the timer stops for it, and a page load, coming back online or a return to the screen still asks. `false` is a failure and is retried without end. So with several regions, ask only for those the page has, and return `false` when any of them was not redrawn; name their kinds only when all were:
+`htmx_foundation.responses` (Python, on Starlette) is what an app's routes answer a page that may have asked through htmx:
 
-   ```js
-   const regions = [["#tasks", "/tasks", "task"], ["#notes", "/notes", "note"]]; // target, URL, kind
-   const refresh = async () => {
-     const here = regions.filter(([target]) => document.querySelector(target));
-     const redrawn = await Promise.all(here.map(([target, url]) => window.ui.refetch(url, {target, swap: "outerHTML"})));
-     if (redrawn.includes(false)) return false;
-     return here.map(([, , kind]) => kind);
-   };
-   ```
-
-   **A `refresh` that reloads the page** follows this pattern:
-
-   ```js
-   const shows = ["status"]; // the kinds this page shows
-   const refresh = async ({retry} = {}) => {
-     if (retry && !retry.some((kind) => shows.includes(kind))) return [];
-     const answer = await fetch(location.href).catch(() => null);
-     if (!answer?.ok || answer.redirected || hasUnsavedInput()) return false; // hasUnsavedInput: the app's own
-     await queue.shown(Date.now(), shows);
-     location.reload();
-     return shows;
-   };
-   ```
-
-   Each part is needed. `retry` lists the kinds held, and comes only with the calls of item 4; without the first line, a page holding only other kinds reloads without end. After a send or a refusal there is no `retry`, and the page reloads whatever is held. Without `shown()` the loaded page finds the entries still held and reloads again. Without the last line the other kinds are released too. An app that names no kinds leaves out `shows`, the first line and the last.
-
-2. **`paint` draws sent entries too.** They come first, with `sent: true` (and `stale: true` once a redraw has failed). Skip one the page already holds, such as a saved row carrying its `client_id`. `writeQueue.badge(entry)` returns a "sent" badge for them: no Remove button, and hidden until `stale`, so code that reaches for the badge's button must check `entry.sent`. Only entries without `sent` are waiting: don't count, merge into or undo a sent one, and keep a control disabled that must not be used twice. An entry with a later one waiting under its key is not painted; it comes back if that one is removed.
-3. **The app's own swap releases:** an htmx swap alone releases nothing, so after its Undo, Delete or edit has redrawn the page call `await queue.shown(since, kinds)`, or a row just deleted is painted again. `since` is `Date.now()` from before the request: what was sent later may not be in the answer. `kinds` is what `refresh` would answer (item 1). Without them, everything held is released.
-4. **`refresh` is also called without a send:** every `REDRAW_EVERY` (`write-queue.js`) while anything is held that the timer has not stopped for (item 1), when the browser comes back online or the app returns to the screen, and on page load for what an earlier page sent. These calls, and only these, pass `{retry: [...]}`, the kinds held. It can run while the user is typing: a `refresh` of your own returns `false` rather than replace unsaved input.
-
-Sent entries are stored in a database of their own (`<name>-queue-sent`), so a tab still running an older release is not locked out. Each open tab holds them until its own redraw; the first redraw in any tab that releases an entry clears its stored copy, so another tab that then reloads an offline copy no longer shows it. Nothing else clears it: entries stay on the device, also after a logout, until a page that shows them redraws. An app whose devices are shared calls `await queue.shown()`, with no names, as the user logs out. A tab still on an older release holds nothing it sends, for itself or the others. The count line, `queue.list()` and `flush` leave them out.
+- `is_htmx(request)` and `trigger_header(*events, notify=None, error=False, undo=None)`, the `HX-Trigger` value.
+- `action_response(request, fallback_url, *events, notify=None, error=False, undo=None)`: 204 with the events and toast
+  for htmx, else a 303 to the page that shows the result. `redirect_response(request, url)` goes to `url` either way.
+- `rejected_response(message)`: a 400 that is shown as its own error toast.
+- `logged_out_response(request)`: for an htmx request with no valid session, a toast and no swap. A write answers 401
+  and says it wasn't saved; a read answers 286, which stops a poll.
+- `safe_return_path(value, prefixes, default)`: `value` if it is a same-origin path under one of `prefixes` (`"/"` allows
+  any), else `default`: for a `next` after login.
 
 ## PWA rules
 
@@ -331,10 +321,10 @@ keep it honest.
    drops packets otherwise holds a cached page for minutes. `sw-pages.js` does both:
 
    ```js
-   importScripts("/static/js/sw-pages.js?v=0.11.0");
+   importScripts("/static/js/sw-pages.js?v=0.16.0");
    const pages = self.foundationPages.create({cacheName: PAGES_CACHE, offlineUrl: OFFLINE_URL});
    self.addEventListener("fetch", (event) => {
-     if (pages.handle(event)) return;
+     if (pages.handle(event)) return;  // before any return for a method other than GET
      // your static assets
    });
    self.addEventListener("message", (event) => {
@@ -345,13 +335,20 @@ keep it honest.
 
    Full page loads are served from the network if it answers within `boundMs` (3000), else from the cache; an uncached
    page keeps waiting, and a network error serves the cached copy, else `offlineUrl` (precache it). Only ok,
-   non-redirected responses are stored. Other requests, htmx's included, are not touched. Options: `ignoreParams`
+   non-redirected responses are stored. A page served from the cache says so: `data-saved-copy` on `<html>` holds the
+   response's `Date`, and `ui.js` shows "Saved copy from ..." with a Reload button in the shell's `#saved-copy`.
+
+   A plain form's POST that fails, or answers 502 to 504, is answered with 204, so the browser stays on the form with its
+   text, and that page says the save may or may not have happened. Every other answer passes through, redirects
+   included, and there is no time limit. `/login` is left alone.
+
+   Other requests, htmx's included, are not touched. Options: `ignoreParams`
    (query parameters that do not change what a page is about, for example `["saved"]`: when the exact URL is not cached,
    the copy stored last among those differing only in them is used), `skip(url)` to leave a URL alone, and
    `store(request, response)` to replace the plain `cache.put`, for example to cap the number of pages.
 
-   Loading `sw-pages.js` also leaves the manifest to the network: its own `fetch` listener stops the event before yours
-   sees it. Call `importScripts` before adding your listeners.
+   Loading `sw-pages.js` also leaves the manifest and `/healthz` to the network: its own `fetch` listener stops the
+   event before yours sees it. Call `importScripts` before adding your listeners.
 
    `warmPages(["/list"])` in a page script (from `pwa-register.js`) keeps pages that have not been visited, or refreshes
    their copies after a change htmx made in place, which never reloads the page. It resolves true when every page was
@@ -374,6 +371,7 @@ directory.
 
 - a foundation URL in a template or the worker at a version other than the installed one;
 - a packaged static file missing from the worker's precache list;
+- a template or the worker naming a file the package no longer has (a precache entry for it stops the worker installing);
 - no `CACHE_NAME` or `VERSION` declaration;
 - **an app file that shadows a packaged one** (an old `app/static/css/foundation.css`, an `app/templates/ui/components.html`).
   The app's directories are searched first, so a leftover copy silently wins. Delete it.

@@ -39,14 +39,25 @@
     toast.remove();
     if (region && !region.querySelector('.toast')) region.hidden = true;
   }
-  // notify(message, {error, undo, actions, sticky}): errors stay until dismissed (x) or a later
+  function closeButton() {
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'icon-button';
+    close.setAttribute('aria-label', 'Dismiss');
+    close.dataset.toastClose = '';
+    close.textContent = '×';
+    return close;
+  }
+  // notify(message, {error, undo, actions, sticky, close}): errors stay until dismissed (x) or a later
   // request succeeds; confirmations fade after 4s, or 8s when they offer Undo
-  // (a path that is POSTed with htmx). `actions` adds buttons ({label, onClick, secondary});
-  // a `sticky` error also survives later successful requests (e.g. failed offline syncs).
-  function notify(message, { error = false, undo = '', actions = [], sticky = false } = {}) {
+  // (a path that is POSTed with htmx). `actions` adds buttons ({label, onClick, secondary}).
+  // A `sticky` toast stays: an error through later successful requests, a confirmation without
+  // fading or giving way to the next one. `close: false` leaves out the x and keeps the toast
+  // when another has the same text: closing it would hide something that is still unsaved.
+  function notify(message, { error = false, undo = '', actions = [], sticky = false, close = true } = {}) {
     const region = toastRegion();
     region.querySelectorAll(error ? '.toast--error' : '.toast:not(.toast--error)').forEach((old) => {
-      if (!error || old.firstChild.textContent === message) removeToast(old);
+      if (error ? !old._keep && old.firstChild.textContent === message : !old._sticky) removeToast(old);
     });
     const toast = document.createElement('div');
     toast.className = error ? 'toast toast--error' : 'toast';
@@ -74,23 +85,16 @@
         button.dataset.toastUndo = undo;
         buttons.append(button);
       }
-      if (error) {
-        const close = document.createElement('button');
-        close.type = 'button';
-        close.className = 'icon-button';
-        close.setAttribute('aria-label', 'Dismiss');
-        close.dataset.toastClose = '';
-        close.textContent = '×';
-        buttons.append(close);
-      }
+      if (error && close) buttons.append(closeButton());
       toast.append(buttons);
     }
     toast._sticky = sticky;
+    toast._keep = !close;
     region.hidden = false;
     region.append(toast);
     liftToasts();
     region.scrollTop = region.scrollHeight; // in a stack taller than the screen, the new one shows
-    if (!error) toast._timer = setTimeout(() => removeToast(toast), undo || actions.length ? 8000 : 4000);
+    if (!error && !sticky) toast._timer = setTimeout(() => removeToast(toast), undo || actions.length ? 8000 : 4000);
     return toast;
   }
   window.ui = Object.assign(window.ui || {}, { notify, dismiss: removeToast });
@@ -101,8 +105,13 @@
     const undo = event.target.closest?.('[data-toast-undo]');
     if (!undo || !window.htmx) return;
     const toast = undo.closest('.toast');
-    const done = () => removeToast(toast);
-    htmx.ajax('POST', undo.dataset.toastUndo, { source: undo, target: document.body, swap: 'none' }).then(done, done);
+    // The toast stays until the request has been made: htmx.ajax resolves at once when the connection check
+    // below holds the request back, and htmx drops the request of a button that has left the page.
+    clearTimeout(toast._timer);
+    toast._sticky = true;
+    if (!toast.querySelector('[data-toast-close]')) toast.querySelector('.toast-actions').append(closeButton());
+    undo.addEventListener('htmx:afterRequest', () => removeToast(toast), { once: true });
+    htmx.ajax('POST', undo.dataset.toastUndo, { source: undo, target: document.body, swap: 'none' }).catch(() => {});
   });
 
   function scopedOutput(element) {
@@ -402,15 +411,57 @@
         : field.value !== loadedValue(field) && !field.matches('[data-poll-guard="off"]')));
   }
   // A page's own refetch of the region `options.target` (htmx.ajax's context), and whether this request's answer
-  // redrew it: what `write-queue.js` asks of `refresh` with `keepSent`. Held back, like a poll, while the user has
-  // input in the region, with the same data-poll-guard="off". False also when the page has no such region: the page
-  // that has it may be opened from an offline copy. One at a time: while one is out, htmx puts off a second.
+  // redrew it. Held back, like a poll, while the user has input in the region, with the same data-poll-guard="off".
+  // False also when the page has no such region. One at a time: while one is out, htmx puts off a second.
+  // With `wait`, one that did not redraw is tried again when something may have changed, until one has: what an app
+  // calls after a save.
   const REFETCH_TIMEOUT = 30000; // a connection that died silently must not hold up the next try
   let refetches = Promise.resolve();
-  function refetch(url, options) {
+  function refetch(url, { wait = false, ...options }) {
+    if (wait) return refetchUntilDrawn(url, options);
     const run = refetches.then(() => refetchNow(url, options));
     refetches = run.catch(() => {});
     return run;
+  }
+  const waiting = new Map(); // "target url" -> the one waiter for it
+  function refetchUntilDrawn(url, options) {
+    const key = `${options.target} ${url}`;
+    let waiter = waiting.get(key);
+    if (waiter) {
+      waiter.asked += 1;
+      waiter.wake?.();
+    } else {
+      waiter = { asked: 0 };
+      waiting.set(key, waiter);
+      waiter.done = drawn(url, options, waiter).finally(() => waiting.delete(key));
+    }
+    return waiter.done;
+  }
+  const NEXT_CHANCE = ['focusout', 'toggle', 'change', 'htmx:afterRequest', 'app:visible'];
+  async function drawn(url, options, waiter) {
+    for (;;) {
+      const { asked } = waiter;
+      // Listening from before the request: the user may leave the field while it is out.
+      let woken = false;
+      const wake = (event) => {
+        // Our own refetch ending is no new chance: it would ask again at once, without end.
+        if (event?.detail?.requestConfig?.triggeringEvent?.type === 'app:refetch') return;
+        woken = true;
+        setTimeout(() => waiter.resume?.(), 0); // after the event: focus has moved by then
+      };
+      waiter.wake = wake;
+      NEXT_CHANCE.forEach((type) => document.addEventListener(type, wake, true));
+      try {
+        const redrawn = await refetch(url, options);
+        // A later call asks about a later change: the answer in hand may predate it.
+        if (!document.querySelector(options.target)) return false;
+        if (redrawn && waiter.asked === asked) return true;
+        if (!redrawn && !woken) await new Promise((resolve) => { waiter.resume = resolve; });
+      } finally {
+        waiter.resume = null;
+        NEXT_CHANCE.forEach((type) => document.removeEventListener(type, wake, true));
+      }
+    }
   }
   async function refetchNow(url, options) {
     const region = document.querySelector(options.target);
@@ -739,6 +790,135 @@
     if (detail?.undo || detail?.error) notify(String(message), { undo: detail.undo || '', error: !!detail.error });
     else feedback(event.target, String(message));
   });
+
+  // Connection check: a plain POST form leaves the page, so without a connection the browser would show its own
+  // error page, and an htmx write has no time limit. Before either, saving.js asks /healthz until the server
+  // answers; then the write is sent once, as it was pressed. The write itself is never repeated: it has no client
+  // id. Fields stay open meanwhile, and nothing is remembered: nothing was sent.
+  const checking = new WeakMap(); // form, else element -> the writes being checked
+  const unsent = new WeakMap(); // the same -> removes its message
+  const passing = new WeakSet(); // forms being submitted after their check
+  // `send` returns false when a redraw during the check took the form or button away: then nothing was sent.
+  async function check(scope, key, form, send) {
+    const keys = checking.get(scope) || new Set();
+    if (keys.has(key)) return;
+    checking.set(scope, keys.add(key));
+    // In a saving.form() form the notice is saving.js's, and may be saying that an entry is not saved.
+    const notice = form && !('savingForm' in form.dataset) ? form.querySelector('[data-save-notice]') : null;
+    const clear = () => { unsent.get(scope)?.(); unsent.delete(scope); };
+    const say = (text, actions = []) => {
+      clear();
+      if (notice) {
+        window.saving.say(notice, text, actions);
+        unsent.set(scope, () => window.saving.say(notice, ''));
+      } else {
+        const failed = actions.length > 0;
+        const toast = notify(text, { error: failed, sticky: true, close: failed, actions });
+        unsent.set(scope, () => removeToast(toast));
+      }
+    };
+    clear();
+    const { kind } = await window.saving.reach(() => say('Connecting...'));
+    keys.delete(key);
+    clear();
+    if (kind === 'ok') {
+      if (send() === false) {
+        notify('Not saved: the page was updated meanwhile. Please try again.', { error: true, sticky: true });
+      }
+    } else {
+      say(`Not saved: ${kind === 'offline' ? 'no connection' : 'the server has a problem'}.`,
+        [{ label: 'Try again', onClick: () => check(scope, key, form, send) }]);
+    }
+  }
+  // Whether a write to `url` is one to check.
+  const checked = (url) => {
+    const { origin, pathname } = new URL(url, document.baseURI);
+    return !!window.saving && origin === location.origin && pathname !== '/login';
+  };
+  // Capture, before every other handler: the second pass of a checked form, and a second press during its check,
+  // run none of them, so a confirmation is asked once.
+  window.addEventListener('submit', (event) => {
+    const second = checking.get(event.target)?.size > 0;
+    if (second) event.preventDefault();
+    if (second || passing.has(event.target)) event.stopImmediatePropagation();
+  }, true);
+  // Bubbling to the window: after the form's own confirmation and the app's handlers, which may take it over.
+  window.addEventListener('submit', (event) => {
+    const { target: form, submitter } = event;
+    const attribute = (name) => submitter?.getAttribute(`form${name}`) ?? form.getAttribute(name);
+    if (event.defaultPrevented || (attribute('method') || '').toLowerCase() !== 'post') return;
+    if ((attribute('target') || '_self') !== '_self' || !checked(attribute('action') || location.href)) return;
+    event.preventDefault();
+    check(form, '', form, () => {
+      if (!form.isConnected || (submitter && submitter.form !== form)) return false;
+      // A button that its handler disabled on the first pass would lose its name and value from the form.
+      const disabled = submitter?.disabled;
+      if (disabled) submitter.disabled = false;
+      passing.add(form);
+      form.requestSubmit(submitter);
+      passing.delete(form);
+      if (disabled) submitter.disabled = true;
+    });
+  });
+  // htmx fires this before every request.
+  window.addEventListener('htmx:confirm', (event) => {
+    const { elt, verb, path, triggeringEvent, question, issueRequest } = event.detail;
+    if (event.defaultPrevented || verb === 'get' || !checked(path)) return;
+    // Polls and load triggers are not the user's doing.
+    const type = triggeringEvent?.type;
+    if (type === 'load' || (triggeringEvent === undefined && /\bevery\b/.test(elt.getAttribute('hx-trigger') || ''))) return;
+    const form = elt.matches('form') ? elt : elt.form || elt.closest('form');
+    const submitter = triggeringEvent?.submitter;
+    // What htmx validates and finds invalid, it reports itself and does not send.
+    const validates = !submitter?.formNoValidate
+      && ((elt.matches('form') && !elt.noValidate) || elt.getAttribute('hx-validate') === 'true');
+    if (validates && (elt.matches(':invalid') || form?.matches(':invalid'))) return;
+    event.preventDefault();
+    const scope = form || elt;
+    const key = form ? '' : `${verb} ${path}`; // htmx.ajax without a source sends everything from <body>
+    if (checking.get(scope)?.has(key) || (question && !window.confirm(question))) return;
+    check(scope, key, form, () => {
+      if (!elt.isConnected) return false;
+      // htmx forgets the pressed button when it loses the focus, and then leaves out its name and value.
+      if (submitter?.name) submitter.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      issueRequest(true)?.catch?.(() => {});
+    });
+  });
+
+  // A page the service worker served from its copy says so (sw-pages.js marks <html>).
+  function savedCopyLine() {
+    const served = document.documentElement.dataset.savedCopy;
+    const line = document.getElementById('saved-copy');
+    if (served === undefined || !line) return;
+    const at = new Date(served);
+    let from = '';
+    if (served && !Number.isNaN(at.getTime())) {
+      const day = at.toDateString() === new Date().toDateString()
+        ? '' : `${at.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}, `;
+      const time = at.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+      from = ` from ${day}${time.replace(/\s/g, ' ').toLowerCase()}`;
+    }
+    const words = document.createElement('span');
+    words.textContent = `Saved copy${from}.`;
+    const reload = document.createElement('button');
+    reload.type = 'button';
+    reload.className = 'secondary compact';
+    reload.textContent = 'Reload';
+    reload.addEventListener('click', () => location.reload());
+    line.replaceChildren(words, ' ', reload);
+    line.hidden = false;
+  }
+  savedCopyLine();
+
+  // The worker's answer to a plain form whose connection was lost while it was being sent (sw-pages.js).
+  if (navigator.serviceWorker) {
+    navigator.serviceWorker.addEventListener('message', (event) => {
+      if (event.data?.type !== 'pages:lost-save') return;
+      notify('The connection dropped while saving. It may have been saved: check before you send it again.',
+        { error: true, sticky: true });
+    });
+    navigator.serviceWorker.startMessages();
+  }
 
   // Reopening an installed app shows the page it last had, however old. A page hidden
   // for RESUME_RELOAD_MS reloads on return, unless the browser is offline, the page did not load

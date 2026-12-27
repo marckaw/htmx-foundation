@@ -14,10 +14,9 @@ SCRIPTS = (
     ("js/pwa-register.js", False),
     ("js/menu.js", False),
     ("js/ui.js", True),
+    ("js/saving.js", True),
     ("js/combobox.js", True),
     ("js/carousel.js", True),
-    ("js/outbox-sync.js", True),
-    ("js/write-queue.js", True),
 )
 
 # Loaded by a service worker through importScripts, never by a page.

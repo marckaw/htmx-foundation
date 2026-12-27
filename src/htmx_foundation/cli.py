@@ -15,6 +15,8 @@ from pathlib import Path
 from . import __version__
 from .assets import asset_url, static_paths, template_paths
 
+# Packaged files that a release has taken out. A precache entry that names one answers 404 and the worker never installs.
+REMOVED_FILES = ("js/write-queue.js", "js/outbox-sync.js")
 PRECACHE_ARRAY = re.compile(r"(const (?:PRECACHE_URLS|SHELL_ASSETS) = \[)")
 
 
@@ -71,12 +73,24 @@ def stale_urls(label: str, root: Path, files: list[Path], version: str = __versi
     return errors
 
 
+def removed_files(label: str, root: Path, files: list[Path], static_dir: Path) -> list[str]:
+    errors = []
+    for file in files:
+        if not file.is_file():
+            continue
+        text = file.read_text()
+        errors += [f"{label}: {file.relative_to(root)} names static/{path}, which the package no longer has; remove it"
+                   for path in REMOVED_FILES if f"/static/{path}" in text and not (static_dir / path).exists()]
+    return errors
+
+
 def check_app(root: Path, worker: Path, templates: Path, static: Path) -> list[str]:
     label = root.name
     if not root.is_dir():
         return [f"{label}: app directory not found at {root}"]
     errors = validate_structure(label, worker)
     errors += stale_urls(label, root, app_templates(templates) + [worker])
+    errors += removed_files(label, root, app_templates(templates) + [worker], static)
     errors += shadowed(label, templates, static)
     return errors
 

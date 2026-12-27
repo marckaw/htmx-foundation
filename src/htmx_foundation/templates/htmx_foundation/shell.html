@@ -41,7 +41,8 @@
 </nav>
 {% endif %}
 <main class="{% block main_class %}{% endblock %}">
-<p id="queue-status" class="queue-status" role="status" hidden></p>
+<p id="saved-copy" class="shell-note" role="status" hidden></p>
+<p id="save-status" class="shell-note" role="status" hidden></p>
 {% block content %}{% endblock %}
 </main>
 {{ toast() }}

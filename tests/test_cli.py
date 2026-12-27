@@ -251,3 +251,19 @@ def test_the_module_runs_as_a_script():
                             capture_output=True, text=True, check=False)
     assert result.returncode == 0
     assert __version__ in result.stdout
+
+
+def test_check_reports_a_file_the_package_no_longer_has(app):
+    app.adopt()
+    app.page.write_text(app.page.read_text() + f'<script src="/static/js/write-queue.js?v={__version__}"></script>\n')
+    app.worker.write_text(app.worker.read_text() + "// '/static/js/outbox-sync.js?v=0.15.0'\n")
+    errors = app.check()
+    assert any("app/templates/page.html names static/js/write-queue.js" in error for error in errors), errors
+    assert any("sw.js names static/js/outbox-sync.js" in error for error in errors), errors
+
+
+def test_an_apps_own_file_of_a_removed_name_is_not_an_error(app):
+    app.adopt()
+    (app.static / "js/write-queue.js").write_text("// the app's own\n")
+    app.page.write_text(app.page.read_text() + '<script src="/static/js/write-queue.js"></script>\n')
+    assert app.check() == []

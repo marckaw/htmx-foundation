@@ -7,13 +7,14 @@ the server can be shut down (a refused connection).
 from __future__ import annotations
 
 import json
+import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread, Timer
 from urllib.parse import urlsplit
 
 import pytest
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 import htmx_foundation
 from htmx_foundation.testing.pwa_lifecycle import wait, wait_for_control
@@ -22,6 +23,12 @@ pytestmark = pytest.mark.browser
 
 SCRIPT = htmx_foundation.STATIC_DIR / "js/sw-pages.js"
 REGISTER = htmx_foundation.STATIC_DIR / "js/pwa-register.js"
+UI = htmx_foundation.STATIC_DIR / "js/ui.js"
+
+FORM = """<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Form</title>
+<script src="/static/js/ui.js" defer></script></head><body>
+<form method="post" action="/save"><input name="note" id="note"><button id="save">Save</button></form>
+<script src="/static/js/pwa-register.js"></script></body></html>"""
 
 PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>{title}</title>{head}</head>
 <body><h1>{title}</h1><script src="/static/js/pwa-register.js"></script></body></html>"""
@@ -35,6 +42,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
 self.addEventListener('fetch', (event) => {
   if (pages.handle(event)) return;
+  if (new URL(event.request.url).pathname === '/healthz') return event.respondWith(new Response('from the worker'));
   if (new URL(event.request.url).pathname.startsWith('/static/')) {  // cache-first, as an app's static path is
     event.respondWith(caches.match(event.request).then((cached) => cached || fetch(event.request)));
   }
@@ -49,6 +57,8 @@ class Site:
         self.version = 1           # shown in every page title, to tell a fresh response from a cached one
         self.status = 200
         self.manifest_link = ""
+        self.posted: list[str] = []
+        self.save_status = 303     # what a POST answers; 0 closes the connection
         self.holds: dict[str, Event] = {}
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
         self.thread = Thread(target=self.server.serve_forever, daemon=True)
@@ -90,6 +100,10 @@ class Site:
                     return self.send(200, "text/javascript", SCRIPT.read_bytes())
                 if path == "/static/js/pwa-register.js":
                     return self.send(200, "text/javascript", REGISTER.read_bytes())
+                if path == "/static/js/ui.js":
+                    return self.send(200, "text/javascript", UI.read_bytes())
+                if path == "/healthz":
+                    return self.send(200, "text/plain", "ok")
                 version = site.version  # as when the request arrived: a held response is an old one
                 if path == "/static/manifest.json":
                     return self.send(200, "application/manifest+json", f'{{"name": "v{version}"}}')
@@ -101,7 +115,19 @@ class Site:
                     return self.send(200, "text/html", "<!doctype html><title>Offline</title>")
                 if self.headers.get("HX-Request"):
                     return self.send(200, "text/html", "<p>fragment</p>")
+                if path == "/form":
+                    return self.send(200, "text/html", FORM)
                 return self.send(site.status, "text/html", PAGE.format(title=f"{self.path} v{version}", head=site.manifest_link))
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                site.posted.append(self.path)
+                if not site.save_status:
+                    self.close_connection = True
+                    return None
+                if site.save_status == 303:
+                    return self.send(303, "text/plain", "", {"Location": "/saved"})
+                return self.send(site.save_status, "text/html", "<!doctype html><title>Answer</title>")
 
             def log_message(self, format, *args):
                 pass
@@ -312,3 +338,87 @@ def test_keep_pages_warms_once_an_hour_and_again_for_a_new_worker(page, site):
     assert "v1" in entry(page, "/kept")
     page.evaluate("() => navigator.serviceWorker.dispatchEvent(new Event('controllerchange'))")
     wait_for_entry(page, "/kept", "/kept v2")
+
+
+def saved_copy(page):
+    return page.evaluate("document.documentElement.getAttribute('data-saved-copy')")
+
+
+def test_a_cached_copy_is_marked_and_a_fresh_page_is_not(page, site):
+    start(page, site)
+    page.goto(f"{site.base_url}/list")
+    wait(page, "async () => !!(await (await caches.open('pages')).match('/list'))")
+    assert saved_copy(page) is None
+    site.stop()
+    page.reload()
+    assert page.title() == "/list v1"
+    assert saved_copy(page).endswith(" GMT")
+    stored = page.evaluate("async () => (await (await caches.open('pages')).match('/list')).text()")
+    assert "data-saved-copy" not in stored and "data-saved-copy" not in page.inner_html("body")
+    page.goto(f"{site.base_url}/never")
+    assert page.title() == "Offline" and saved_copy(page) is None
+
+
+def test_healthz_is_left_to_the_network(page, site):
+    start(page, site)
+    assert page.evaluate("async () => (await fetch('/healthz', {cache: 'no-store'})).text()") == "ok"
+
+
+def open_form(page, site):
+    start(page, site)
+    page.goto(f"{site.base_url}/form")
+    wait_for_control(page)
+    page.fill("#note", "typed words")
+
+
+LOST = "The connection dropped while saving. It may have been saved: check before you send it again."
+
+
+@pytest.mark.parametrize("status", [0, 502, 503, 504], ids=["dropped", "502", "503", "504"])
+def test_a_save_that_loses_its_connection_keeps_the_page_and_says_so(page, site, status):
+    open_form(page, site)
+    other = page.context.new_page()
+    other.goto(f"{site.base_url}/list")
+    twin = page.context.new_page()
+    twin.goto(f"{site.base_url}/form")
+    site.save_status = status
+    page.bring_to_front()
+    page.click("#save")
+    expect(page.locator("#request-feedback .toast--error")).to_contain_text(LOST)
+    assert page.url == f"{site.base_url}/form" and page.input_value("#note") == "typed words"
+    assert len(site.posted) >= 1
+    page.wait_for_timeout(200)
+    assert not other.locator("#request-feedback").count()
+    assert not twin.locator("#request-feedback").count()
+
+
+def test_an_offline_save_keeps_the_page(page, site):
+    open_form(page, site)
+    site.stop()
+    page.click("#save")
+    expect(page.locator("#request-feedback .toast--error")).to_contain_text(LOST)
+    assert page.input_value("#note") == "typed words"
+
+
+@pytest.mark.parametrize("status, title", [(303, "/saved v1"), (500, "Answer"), (422, "Answer")])
+def test_other_answers_to_a_save_pass_through(page, site, status, title):
+    open_form(page, site)
+    site.save_status = status
+    page.click("#save")
+    page.wait_for_function("(title) => document.title === title", arg=title)
+
+
+def test_without_a_client_id_the_page_at_the_referrer_is_told(page, site, monkeypatch):
+    # Chromium names the sending page on a form's POST. The fallback is for a browser that leaves the id empty.
+    monkeypatch.setattr(sys.modules[__name__], "WORKER", WORKER.replace("if (pages.handle(event)) return;", """
+  const nameless = {request: event.request, clientId: '', respondWith: (r) => event.respondWith(r),
+    waitUntil: (p) => event.waitUntil(p)};
+  if (pages.handle(nameless)) return;"""))
+    open_form(page, site)
+    other = page.context.new_page()
+    other.goto(f"{site.base_url}/list")
+    site.save_status = 502
+    page.bring_to_front()
+    page.click("#save")
+    expect(page.locator("#request-feedback .toast--error")).to_contain_text(LOST)
+    assert not other.locator("#request-feedback").count()

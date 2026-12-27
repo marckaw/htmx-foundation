@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.16.0 - 2026-12-26
+
+**Incompatible:** the offline write queue is gone. A save that can't reach the server is retried while the page is open, then the user is told; nothing is queued or sent later. Old queue databases on a device are neither read nor deleted, so open each app online once on every device before the upgrade is deployed.
+
+- Removed: `js/write-queue.js`, `js/outbox-sync.js` and the shell's `#queue-status` line. Remove their precache entries and script tags; `check` reports them.
+- New `js/saving.js`, global `saving` (README, "Saving"): `form`, `tap`, `send`, `unsaved`, `idle`, with `saved`, `refused` and `discarded` callbacks. Typed text is kept in IndexedDB until it is saved, refused or discarded, or a tap replaces it under its key. The shell has a new `#save-status` line for entries of other pages.
+- `ui.js`: every plain `POST` form and every htmx request other than GET that the user starts now waits for `GET /healthz` to answer, so **each app needs `/healthz` without a login**. An `htmx.ajax` POST of the app's own now resolves before its request is sent: wait for `htmx:afterRequest` instead.
+- `ui.js`: `ui.refetch(url, {wait: true})` tries again until the region has redrawn.
+- `ui.js`: `notify` takes `close: false`; a `sticky` confirmation neither fades nor gives way to the next one.
+- New `htmx_foundation.responses` (README, "Server answers"): the htmx and login-return helpers the apps each copied, plus `logged_out_response`.
+- `sw-pages.js`: a page served from the cache is marked, and `ui.js` shows "Saved copy from ..." in the shell's new `#saved-copy`. A plain form's POST that loses its connection leaves the user on the form, with a message: **call `pages.handle(event)` before the worker returns for methods other than GET**. `/healthz` is never answered from a cache.
+
 ## v0.15.0 - 2026-12-26
 
 - `write-queue.js`: new opt-in `keepSent: true`: a sent entry stays on the page, marked "sent", until a redraw of the page succeeds, so a failed refetch no longer makes it vanish. New `queue.shown(since, kinds)` and `window.ui.refetch(url, context)`. To adopt it, see README, "Keeping a sent entry on the page".
