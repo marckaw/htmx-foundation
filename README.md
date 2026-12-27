@@ -220,9 +220,9 @@ All are dependency-free and use delegated events, so HTMX-replaced fragments nee
 
 ## Saving
 
-What a save does when the server can't be reached: retry while the page is open, then say "Not saved" and leave it to
-the user. Nothing is sent in the background, and after the retry nothing is sent without a press. Typed text is kept in
-IndexedDB (database `saving`) until it is saved, refused or discarded. The times are `saving.limits` (`saving.js`): one
+What a save does when the server can't be reached: retry for `limits.total` from the press, whichever page the user is
+on, then say "Not saved" and leave it to the user. Nothing is sent in the background, and after the retry nothing is sent
+without a press. Typed text is kept on the device until it is saved, refused or discarded. The times are `saving.limits` (`saving.js`): one
 attempt, the pause between attempts, the time after which no attempt starts, the delay before "Connecting...", and the
 longest wait for the device's store.
 
@@ -246,9 +246,9 @@ saving.refresh = () => {};                  // the app's redraw of what a lost a
 ```
 
 - **The server** takes the body as JSON with a `client_id` and answers 2xx `{"ok": true}`. A repeat of an id must
-  change nothing. A 4xx with `{"error": "..."}` is a refusal: the message is shown and the entry forgotten. A 401 or a
-  redirect to `/login` reads "you're logged out", with a "Log in" that returns to the page (a link in a form's message,
-  a button in a toast). Everything else is tried again.
+  change nothing. A 4xx with `{"error": "..."}` is a refusal: the message is shown (a toast stays until it is closed)
+  and the entry forgotten. A 401 or a redirect to `/login` reads "you're logged out", with a "Log in" that returns to
+  the page (a link in a form's message, a button in a toast). Everything else is tried again.
 - **`adds: true`:** the body is built once, at the press, and Try again sends that id and body; from "Connecting..."
   on the fields are locked. **`adds: false`:** the fields stay open, and Try again sends what they hold then, with a new
   id if that differs. After a save only fields that still hold what was sent are cleared. While an added entry is
@@ -266,20 +266,28 @@ saving.refresh = () => {};                  // the app's redraw of what a lost a
   `notice`, and every tap) it is a toast.
 - **Taps** are painted at once and go back when not saved; one toast covers all that failed. They are not remembered.
   `paint` must find its row by id each time: it runs again after every htmx swap while the tap is being sent.
-- **The store:** an entry is on disk (`durability: "strict"`) before its first attempt goes out, and the reason before
-  "Not saved" shows, so both survive a force-stop. `localStorage` doesn't: it reaches the disk late. If the store
-  can't be opened or written, or takes longer than `limits.store`, the send goes ahead and the text stays on the open
-  page only; nothing says it is remembered.
+- **The store:** an entry is on disk (IndexedDB, database `saving`, `durability: "strict"`) before its first attempt goes
+  out, and the reason before "Not saved" shows, so both survive a force-stop. Until it is there, a copy stands in
+  `localStorage` (`saving:entry:<key>`): that reaches the disk late, but a page that goes away at once loses its
+  IndexedDB write. If IndexedDB can't be written, the copy stays. If neither can, or the store takes longer than
+  `limits.store`, the send goes ahead; nothing says the text is remembered.
+- **Leaving during a send:** the next page in view goes on with it under the same `client_id`, within `limits.total` of the
+  press, and shows it like any send: in its form or box if the page has it, else in the shell's `#save-status`. The page
+  that registers the form gets `saved` or `refused`; on another page a refusal is a toast naming the entry, which stays
+  on the device as not saved until its own page shows it, and `refresh` runs after a save. Opened after that time, the
+  entry reads "Not saved" and waits for a press. Attempts under one key never overlap, also between tabs, and a newer
+  entry under the key replaces the older one everywhere.
 - **After a reload** `form` refills the fields and shows the message, and fires `saving:restored` (`detail`: the body)
   on the form. This comes shortly after `form` returns, once the store has been read; a press before that waits for it.
   Text typed meanwhile stays: the message then names the entry, and a press tries that one first. A box outside a form is the app's to refill: `unsaved(prefix, place)` calls `place(entry)`, which fills
   the box and returns `{notice, saved, refused, discarded}` (and `body`, a function, where Try again should read the
   box anew) to show the entry there. After a swap, entries this page holds are placed before the call returns; at a
   page load they follow once the store has been read, so `place` must keep text typed in the box meanwhile. Every other page shows one line, with a link, in the shell's `#save-status`. A page without the shell adds `<p id="save-status" class="shell-note" role="status" hidden></p>`.
-- **`keepalive: true`** (a page being hidden) makes one attempt, at the same moment as the write to the store: the page
-  may not live long enough to wait for it.
+- **`keepalive: true`** (a page being hidden) makes its first attempt at the same moment as the write to the store: the
+  page may not live long enough to wait for it. The rest is as for any send: no further attempt while the page is hidden.
 - **`refresh`** is called once, after a tap failed or an entry was discarded, at the next `online` event, return to the
-  app or successful send: the server may have saved what looked lost.
+  app or successful send: the server may have saved what looked lost. It also runs when the page went on with another
+  page's entry and saved it, and when one of its entries turns out to have been settled on another page.
 
 ### Every other write
 
@@ -287,7 +295,7 @@ saving.refresh = () => {};                  // the app's redraw of what a lost a
 user starts, then sends it once, with the pressed button and its `formaction`. Each app serves `/healthz` without a
 login. Browser validation and `confirm` or `hx-confirm` come first. Without an answer the page stays as it is, with
 "Not saved" and Try again in the form's `[data-save-notice]`, else in a toast (also for a `saving.form` form, whose
-notice is its own). If a redraw took the
+notice is its own). Writes that failed one after the other keep a toast each. If a redraw took the
 form or button away meanwhile, a toast says it was not saved. The write itself is never repeated: it has no client id. `saving.*` sends, polls, `ui.refetch` and `/login` are not checked.
 
 A connection lost while a plain form's own POST is out is the worker's part (PWA rules, 4).
@@ -321,7 +329,7 @@ keep it honest.
    drops packets otherwise holds a cached page for minutes. `sw-pages.js` does both:
 
    ```js
-   importScripts("/static/js/sw-pages.js?v=0.16.0");
+   importScripts("/static/js/sw-pages.js?v=0.16.1");
    const pages = self.foundationPages.create({cacheName: PAGES_CACHE, offlineUrl: OFFLINE_URL});
    self.addEventListener("fetch", (event) => {
      if (pages.handle(event)) return;  // before any return for a method other than GET

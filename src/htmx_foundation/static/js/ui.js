@@ -796,7 +796,7 @@
   // answers; then the write is sent once, as it was pressed. The write itself is never repeated: it has no client
   // id. Fields stay open meanwhile, and nothing is remembered: nothing was sent.
   const checking = new WeakMap(); // form, else element -> the writes being checked
-  const unsent = new WeakMap(); // the same -> removes its message
+  const unsent = new WeakMap(); // the same -> a Map: write -> removes its message
   const passing = new WeakSet(); // forms being submitted after their check
   // `send` returns false when a redraw during the check took the form or button away: then nothing was sent.
   async function check(scope, key, form, send) {
@@ -805,16 +805,19 @@
     checking.set(scope, keys.add(key));
     // In a saving.form() form the notice is saving.js's, and may be saying that an entry is not saved.
     const notice = form && !('savingForm' in form.dataset) ? form.querySelector('[data-save-notice]') : null;
-    const clear = () => { unsent.get(scope)?.(); unsent.delete(scope); };
+    const messages = unsent.get(scope) || new Map();
+    unsent.set(scope, messages);
+    const clear = () => { messages.get(key)?.(); messages.delete(key); };
     const say = (text, actions = []) => {
       clear();
       if (notice) {
         window.saving.say(notice, text, actions);
-        unsent.set(scope, () => window.saving.say(notice, ''));
+        messages.set(key, () => window.saving.say(notice, ''));
       } else {
         const failed = actions.length > 0;
         const toast = notify(text, { error: failed, sticky: true, close: failed, actions });
-        unsent.set(scope, () => removeToast(toast));
+        toast._keep = failed; // another write's message has the same words
+        messages.set(key, () => removeToast(toast));
       }
     };
     clear();

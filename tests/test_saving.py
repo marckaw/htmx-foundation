@@ -229,6 +229,14 @@ def context(browser):
     context.close()
 
 
+def patient(page):
+    """Time enough for the next page to load on a busy machine before an entry's time is up. For this page and all that
+    open after it in its context."""
+    limits = json.dumps(FAST | {"attempt": 10000, "total": 20000})
+    page.context.add_init_script(f"sessionStorage.setItem('limits', JSON.stringify({limits}))")
+    page.evaluate(f"() => {{ Object.assign(saving.limits, {limits}); }}")
+
+
 def open_page(context, site, path="/"):
     page = context.new_page()
     errors = []
@@ -429,15 +437,18 @@ def test_no_attempt_starts_while_the_page_is_hidden(page, site):
     expect(message(page)).to_contain_text("Not saved: the server has a problem.")  # the time runs on the clock
 
 
-def test_a_page_being_hidden_makes_one_attempt(page, site):
-    site.script = [(500, {})] * 5
-    outcome = page.evaluate("""() => saving.send({key: 'amount', url: '/api/level', adds: false, body: {level: 1},
-        label: 'Amount', keepalive: true})""")
-    assert outcome == "failed" and len(site.received) == 1
+def test_a_page_being_hidden_makes_one_attempt_and_goes_on_when_it_is_back(page, site):
+    page.evaluate("saving.limits.total = 10000")
     site.script = [(500, {})] * 2
-    page.click("#request-feedback >> text=Try again")
-    wait(page, "async () => saving.idle()")  # a later Try again retries as any send does
-    assert len(site.received) == 4
+    page.evaluate("Object.defineProperty(document, 'hidden', {get: () => !window.back, configurable: true})")
+    page.evaluate("""() => { saving.send({key: 'amount', url: '/api/level', adds: false, body: {level: 1},
+        label: 'Amount', keepalive: true, saved: () => window.saved.push('amount')}); }""")
+    until(page, lambda: len(site.received) == 1)
+    page.wait_for_timeout(400)
+    assert len(site.received) == 1
+    page.evaluate("() => { window.back = true; document.dispatchEvent(new Event('visibilitychange')); }")
+    wait(page, "async () => window.saved.length === 1")
+    assert len(site.received) == 3 and len({sent["client_id"] for _, sent in site.received}) == 1
 
 
 # ---------------------------------------------------------------- the same id, or a new one
@@ -525,19 +536,41 @@ def test_a_reload_refills_the_form_and_sends_nothing(page, site):
     assert entry(page, "add") is None
 
 
-def test_a_page_closed_mid_send_says_the_app_closed(context, site):
+def test_the_next_page_goes_on_with_a_send_cut_off(context, site):
+    page = open_page(context, site)
+    patient(page)
+    site.script = ["hold", (500, {}), "hold"]
+    add(page)
+    until(page, lambda: len(site.received) == 1)
+    page.close()
+    again = open_page(context, site)
+    expect(again.locator("#what")).to_have_value("Coffee")
+    until(again, lambda: len(site.received) == 3)
+    site.gate.set()
+    wait(again, "async () => window.saved.length === 1")
+    sent = site.sent("/api/add")
+    assert len(sent) == 3 and all(payload == sent[0] for payload in sent)  # one id, one body
+    expect(message(again)).to_be_hidden()
+    assert again.input_value("#what") == "" and again.locator("#what").is_editable()
+    assert entry(again, "add") is None
+
+
+def test_a_send_cut_off_reads_not_saved_when_its_time_is_up(context, site):
     page = open_page(context, site)
     site.script = ["hold"]
     add(page)
     until(page, lambda: len(site.received) == 1)
     sent = site.sent("/api/add")[0]
-    page.close()
+    page.goto("about:blank")
+    page.wait_for_timeout(FAST["total"])
     again = open_page(context, site)
     expect(message(again)).to_contain_text("Not saved: the app closed before the server answered.")
     assert again.input_value("#what") == "Coffee"
+    again.wait_for_timeout(300)
+    assert len(site.received) == 1  # nothing without a press
     again.click("#add >> text=Try again")
     wait(again, "async () => window.saved.length === 1")
-    assert site.sent("/api/add")[-1] == sent
+    assert site.sent("/api/add") == [sent, sent]
 
 
 def test_discard_asks_first(page, site):
@@ -640,6 +673,7 @@ def test_an_app_shows_a_remembered_entry_in_its_own_box(page, site):
     site.script = [(500, {})] * 50
     page.evaluate("""() => saving.send({key: 'amount:rent', url: '/api/level', adds: false, body: {level: 9},
         label: 'Rent 9'})""")
+    expect(page.locator("#request-feedback")).to_contain_text("Not saved")
     page.goto(f"{site.url}/other")
     site.script = []
     assert page.evaluate("saving.unsaved('amount:').then((all) => all.map((e) => [e.key, e.body.level]))") == [
@@ -741,12 +775,12 @@ def test_a_killed_browser_keeps_the_entry(playwright, tmp_path, site):
         return result
 
     def press(page):
-        site.script = ["hold"]
+        site.script = ["hold"] + ["drop"] * 100
         add(page)
         until(page, lambda: site.received)
 
-    def look(page):
-        expect(message(page)).to_contain_text("Not saved: the app closed before the server answered.")
+    def look(page):  # its time not up, the page that opens has gone on with it
+        expect(message(page)).to_contain_text("Not saved: no connection.")
         assert page.input_value("#what") == "Coffee"
         site.script = ["drop"] * 50
         page.click("#add >> text=Try again")
@@ -808,15 +842,272 @@ def test_a_full_device_leaves_no_older_value_behind(page, site):
     assert entry(page, "amount:rent") is None
 
 
-@pytest.mark.parametrize("sent", ["pagehide", "visibilitychange"])
+LEAVE = """(sent) => (sent === 'pagehide' ? window : document).addEventListener(sent, () =>
+    saving.send({key: 'amount', url: '/api/level', adds: false, body: {level: 7}, label: 'Amount 7', keepalive: true}))"""
+leaving = pytest.mark.parametrize("sent", ["pagehide", "visibilitychange"])
+
+
+@leaving
 def test_a_page_being_left_keeps_the_entry_and_makes_its_attempt(page, site, sent):
-    site.script = ["drop"]
-    page.evaluate("""(sent) => (sent === 'pagehide' ? window : document).addEventListener(sent, () =>
-        saving.send({key: 'amount', url: '/api/level', adds: false, body: {level: 7}, label: 'Amount 7',
-                     keepalive: true}))""", sent)
+    site.script = ["lose"] * 50
+    page.evaluate(LEAVE, sent)
     page.goto(f"{site.url}/other")
     expect(page.locator("#save-status")).to_contain_text("Not saved: Amount 7.")
-    until(page, lambda: not site.script)  # the attempt arrived
+    assert entry(page, "amount")["reason"] == "offline"
+    assert len({payload["client_id"] for payload in site.sent("/api/level")}) == 1
+
+
+@leaving
+def test_a_value_saved_as_the_page_was_left_is_not_reported(page, site, sent):
+    patient(page)
+    page.add_init_script("""document.addEventListener('DOMContentLoaded', () => {
+      window.said = [];
+      const status = document.getElementById('save-status');
+      if (status) new MutationObserver(() => { if (status.textContent) window.said.push(status.textContent); })
+        .observe(status, {childList: true, subtree: true, characterData: true});
+    })""")
+    page.evaluate(LEAVE, sent)
+    page.goto(f"{site.url}/other")
+    page.wait_for_function("() => window.saving && window.saved")
+    wait(page, "async () => saving.idle()")
+    page.wait_for_timeout(500)
+    assert page.evaluate("window.said") == [] and page.evaluate("saving.unsaved()") == []
+    assert page.evaluate("Object.keys(localStorage)") == []
+    assert len({payload["client_id"] for payload in site.sent("/api/level")}) == 1
+
+
+@leaving
+def test_an_entry_survives_a_page_that_goes_before_the_disk_has_it(page, site, busy, sent):
+    # The browser drops a transaction still waiting when its page goes: here behind another tab's.
+    site.script = ["drop"] * 50
+    busy.evaluate(HOLD_STORE)
+    page.evaluate(LEAVE, sent)
+    page.goto(f"{site.url}/other")
+    busy.evaluate("letGo()")
+    expect(page.locator("#save-status")).to_contain_text("Not saved: Amount 7.")
+    until(page, lambda: page.evaluate("Object.keys(localStorage)") == [])  # moved to the disk
+    assert entry(page, "amount")["body"] == {"level": 7}
+
+
+def test_a_press_cut_off_before_the_disk_has_it_is_sent_by_the_next_page(page, site, busy):
+    patient(page)
+    busy.evaluate(HOLD_STORE)
+    add(page)
+    page.goto(f"{site.url}/other")
+    assert not site.received
+    busy.evaluate("letGo()")
+    until(page, lambda: len(site.received) == 1)
+    wait(page, "async () => saving.idle()")
+    assert page.evaluate("window.refreshed") == 1  # it may have been drawn before the save
+    assert entry(page, "add") is None
+
+
+def test_the_next_page_shows_a_send_as_any_page_does(page, site):
+    page.evaluate("sessionStorage.setItem('limits', JSON.stringify({attempt: 1000, pause: 100, total: 5000, notice: 400}))")
+    site.script = ["hold", "hold"]
+    add(page)
+    until(page, lambda: len(site.received) == 1)
+    page.goto(f"{site.url}/other")
+    line = page.locator("#save-status")
+    until(page, lambda: len(site.received) == 2)
+    expect(line).to_be_hidden()
+    expect(line).to_have_text("Connecting...")
+    site.gate.set()
+    expect(line).to_be_hidden()
+    assert page.evaluate("saving.idle()") and entry(page, "add") is None
+
+
+def test_a_refusal_the_next_page_gets_names_the_entry_and_keeps_the_text(page, site):
+    patient(page)
+    site.script = ["hold", (409, {"error": "Too much."})]
+    add(page)
+    until(page, lambda: len(site.received) == 1)
+    page.goto(f"{site.url}/other")
+    expect(page.locator("#request-feedback")).to_contain_text("Coffee $4.50: Too much.")
+    line = page.locator("#save-status")
+    expect(line).to_contain_text("Not saved: Coffee $4.50.")
+    line.get_by_role("link", name="Open").click()
+    expect(message(page)).to_contain_text("Not saved: the server refused it.")
+    assert page.input_value("#what") == "Coffee" and len(site.received) == 2  # nothing without a press
+    site.script = [(409, {"error": "Too much."})]
+    page.click("#add >> text=Try again")
+    expect(message(page)).to_have_text("Too much.")
+    assert page.input_value("#what") == "Coffee" and page.locator("#what").is_editable()
+    assert entry(page, "add") is None
+
+
+def test_a_newer_value_on_the_next_page_is_the_last_to_arrive(page, site):
+    patient(page)
+    site.script = ["hold", "hold"]
+    page.fill("#level-input", "4")
+    page.click("#level-button")
+    until(page, lambda: len(site.received) == 1)
+    page.reload()
+    until(page, lambda: len(site.received) == 2)
+    expect(page.locator("#level-input")).to_have_value("4")
+    page.fill("#level-input", "5")
+    page.click("#level-button")
+    page.wait_for_timeout(200)
+    assert len(site.received) == 2  # waits for the older one
+    site.gate.set()
+    wait(page, "async () => window.saved.length === 1 && saving.idle()")
+    page.reload()
+    page.wait_for_function("() => window.saving && window.saved")
+    page.wait_for_timeout(300)
+    assert [sent["level"] for sent in site.sent("/api/level")] == ["4", "4", "5"]
+    assert page.evaluate("saving.unsaved()") == []
+
+
+def test_an_older_entry_left_in_another_tab_gives_way_to_a_newer_one(context, site):
+    first = open_page(context, site)
+    patient(first)
+    site.script = ["drop"]
+    first.fill("#level-input", "4")
+    first.evaluate("Object.defineProperty(document, 'hidden', {get: () => !window.back, configurable: true})")
+    first.evaluate("document.getElementById('level').requestSubmit()")
+    second = open_page(context, site, "/other")
+    second.evaluate("""() => saving.send({key: 'level', url: '/api/level', adds: false, body: {level: '5'},
+        label: 'Level 5'})""")
+    first.evaluate("() => { window.back = true; document.dispatchEvent(new Event('visibilitychange')); }")
+    first.wait_for_timeout(500)
+    assert site.sent("/api/level")[-1]["level"] == "5"
+    assert [sent["level"] for sent in site.sent("/api/level")].count("5") == 1
+    assert first.evaluate("saving.idle()") and entry(first, "level") is None
+
+
+def test_two_tabs_send_an_entry_once(context, site):
+    first = open_page(context, site)
+    patient(first)
+    site.script = ["hold"]
+    add(first)
+    until(first, lambda: len(site.received) == 1)
+    second = open_page(context, site)
+    expect(second.locator("#what")).to_have_value("Coffee")  # it knows of it, and waits for the attempt under way
+    second.wait_for_timeout(200)
+    site.gate.set()
+    wait(first, "async () => window.saved.length === 1")
+    wait(second, "async () => saving.idle()")
+    assert len(site.received) == 1 and second.evaluate("window.saved") == []
+    assert second.input_value("#what") == "" and second.locator("#what").is_editable()
+    expect(message(second)).to_be_hidden()
+
+
+def test_a_saved_value_is_not_taken_as_discarded_while_it_leaves_the_device(page, site, busy):
+    add(page)
+    wait(page, "async () => window.saved.length === 1")
+    site.script = ["hold"]
+    page.fill("#level-input", "4")
+    page.click("#level-button")
+    until(page, lambda: len(site.received) == 2)
+    busy.evaluate(HOLD_STORE)
+    site.gate.set()
+    page.wait_for_timeout(200)
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    page.wait_for_timeout(200)
+    busy.evaluate("letGo()")
+    wait(page, "async () => window.saved.length === 2")
+    assert page.input_value("#level-input") == "4" and not page.evaluate("ui.unsavedInput()")
+
+
+def test_a_form_already_open_shows_the_entry_the_page_goes_on_with(context, site):
+    second = open_page(context, site)
+    first = open_page(context, site)
+    patient(first)
+    patient(second)
+    site.script = [(500, {})] * 3
+    add(first)
+    until(first, lambda: len(site.received) >= 1)
+    first.close()
+    second.fill("#what", "Tea")
+    second.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    wait(second, "async () => window.saved.length === 1")
+    assert second.evaluate("saved") == ["Coffee"] and second.input_value("#what") == "Tea"  # its own text stays
+    second.click("#add-button")
+    wait(second, "async () => window.saved.length === 2")
+    assert [sent["what"] for sent in site.sent("/api/add")][-2:] == ["Coffee", "Tea"]
+
+
+def test_an_entry_only_the_slot_could_keep_is_shown_by_the_next_page(context, site):
+    context.add_init_script("indexedDB.constructor.prototype.open = () => { throw new DOMException('no', 'UnknownError'); };")
+    page = open_page(context, site)
+    fail_add(page, site)
+    page.reload()
+    expect(message(page)).to_contain_text("Not saved: no connection.")
+    page.click("#add >> text=Try again")
+    wait(page, "async () => window.saved.length === 1")
+    assert page.evaluate("Object.keys(localStorage)") == []
+
+
+def test_a_kept_page_is_redrawn_when_its_entry_went_unseen(page, site):
+    fail_add(page, site)
+    empty_device(page)
+    page.evaluate(BACK)
+    page.wait_for_function("() => window.refreshed === 1")
+
+
+def test_the_line_waits_for_an_attempt_begun_before_the_time_was_up(page, site):
+    page.evaluate("sessionStorage.setItem('limits', JSON.stringify({attempt: 10000, pause: 100, total: 3000, notice: 200}))")
+    site.script = ["hold", "hold"]
+    add(page)
+    until(page, lambda: len(site.received) == 1)
+    page.goto(f"{site.url}/other")
+    until(page, lambda: len(site.received) == 2)
+    page.wait_for_timeout(3500)
+    expect(page.locator("#save-status")).to_have_text("Connecting...")
+    site.gate.set()
+    expect(page.locator("#save-status")).to_be_hidden()
+    assert page.evaluate("saving.idle()")
+
+
+def test_waiting_for_another_tab_takes_nothing_from_an_attempt(page, site):
+    page.evaluate("Object.assign(saving.limits, {attempt: 500, total: 5000})")
+    page.evaluate("""() => { navigator.locks.request('saving:level', () => new Promise((r) => { window.pass = r; })); }""")
+    page.fill("#level-input", "4")
+    page.click("#level-button")
+    page.wait_for_timeout(1000)
+    assert not site.received
+    page.evaluate("pass()")
+    wait(page, "async () => window.saved.length === 1")
+    assert len(site.received) == 1
+
+
+def test_the_tab_in_view_goes_on_for_one_in_the_background(context, site):
+    first = open_page(context, site)
+    patient(first)
+    site.script = [(500, {})]
+    add(first)
+    until(first, lambda: len(site.received) == 1)
+    first.evaluate("Object.defineProperty(document, 'hidden', {get: () => true, configurable: true})")
+    second = open_page(context, site, "/other")
+    until(second, lambda: len(site.received) >= 2)
+    wait(first, "async () => saving.idle()")
+    assert len({sent["client_id"] for sent in site.sent("/api/add")}) == 1
+    assert first.input_value("#what") == "" and entry(first, "add") is None
+
+
+def test_an_entry_too_big_for_the_slot_still_reaches_the_disk(page, site):
+    site.script = [(500, {})] * 50
+    page.evaluate("localStorage.setItem('saving:entry:amount', JSON.stringify({key: 'amount', id: 'older', since: 1}))")
+    page.evaluate("""() => { saving.send({key: 'amount', url: '/api/level', adds: false, label: 'Long',
+        body: {level: 'x'.repeat(6e6)}}); }""")
+    assert page.evaluate("Object.keys(localStorage)") == []
+    until(page, lambda: entry(page, "amount"))
+    page.goto(f"{site.url}/other")
+    expect(page.locator("#save-status")).to_contain_text("Not saved: Long.")
+    assert len(entry(page, "amount")["body"]["level"]) == 6_000_000
+
+
+def test_a_send_cut_off_then_logged_out_says_so(page, site):
+    patient(page)
+    site.script = ["hold"]
+    add(page)
+    until(page, lambda: len(site.received) == 1)
+    site.logged_in = False
+    page.reload()
+    expect(message(page)).to_contain_text("Not saved: you're logged out.")
+    page.reload()
+    expect(message(page)).to_contain_text("Not saved: you were logged out.")
+    assert len(site.received) == 2 and page.input_value("#what") == "Coffee"
 
 
 def test_an_entry_is_gone_also_when_the_app_leaves_the_page_in_saved(page, site):
@@ -1042,25 +1333,68 @@ def test_a_new_entry_shows_in_the_line_of_an_open_tab(page, site, context):
     expect(other.locator("#save-status")).to_contain_text("Not saved: Coffee $4.50.")
 
 
-def test_back_to_a_page_the_browser_really_kept(playwright, site):
-    # The headless shell keeps no page at all, nor does any browser one marked no-store.
+@pytest.fixture
+def keeping(playwright, site):
+    """A page in a browser that keeps pages for Back. The headless shell keeps none, nor does any browser one marked
+    no-store."""
     try:
         browser = playwright.chromium.launch(channel="chromium", ignore_default_args=["--disable-back-forward-cache"])
     except Error:
         pytest.skip("needs the full Chromium: playwright install chromium")
     site.cache_control = "no-cache"
-    try:
-        page = open_page(browser.new_context(), site)
-        page.evaluate("(limits) => { Object.assign(saving.limits, limits); window.kept = true; }", FAST)
-        fail_add(page, site)
-        page.goto(f"{site.url}/other")
-        empty_device(page)
-        page.evaluate("history.back()")  # go_back() waits for a load that never comes
-        page.wait_for_url(site.url + "/", wait_until="commit")
-        expect(message(page)).to_be_hidden()
-        assert page.evaluate("window.kept") is True and page.input_value("#what") == ""
-    finally:
-        browser.close()
+    page = open_page(browser.new_context(), site)
+    page.evaluate("(limits) => { Object.assign(saving.limits, limits); window.kept = true; }", FAST)
+    yield page
+    browser.close()
+
+
+def back(page, site):
+    # Not go_back(): it waits for a load that never comes. Delayed, so evaluate() returns before the page goes.
+    page.evaluate("setTimeout(() => history.back())")
+    page.wait_for_url(site.url + "/", wait_until="commit")
+
+
+def test_back_to_a_page_the_browser_really_kept(keeping, site):
+    fail_add(keeping, site)
+    keeping.goto(f"{site.url}/other")
+    empty_device(keeping)
+    back(keeping, site)
+    expect(message(keeping)).to_be_hidden()
+    assert keeping.evaluate("window.kept") is True and keeping.input_value("#what") == ""
+
+
+@pytest.mark.parametrize("answer", ["hold", (500, {})], ids=["mid-send", "between-tries"])
+def test_back_to_a_page_left_while_it_was_sending(keeping, site, answer):
+    keeping.evaluate("Object.assign(saving.limits, {total: 10000, pause: 1000})")
+    site.script = [answer]
+    add(keeping)
+    until(keeping, lambda: len(site.received) == 1)
+    keeping.goto(f"{site.url}/other")
+    until(keeping, lambda: len(site.received) == 2)
+    wait(keeping, "async () => saving.idle()")
+    back(keeping, site)
+    keeping.wait_for_function("() => window.saving && window.saved")
+    keeping.wait_for_timeout(1500)
+    assert keeping.input_value("#what") == "" and keeping.locator("#what").is_editable()
+    expect(message(keeping)).to_be_hidden()
+    assert len(site.received) == 2
+
+
+
+@leaving
+def test_back_to_a_kept_page_that_sent_a_value_as_it_was_left(keeping, site, sent):
+    keeping.evaluate("Object.assign(saving.limits, {total: 10000, pause: 1000})")
+    keeping.evaluate("sessionStorage.setItem('limits', JSON.stringify({total: 10000}))")
+    site.script = ["hold"]
+    keeping.evaluate(LEAVE, sent)
+    keeping.goto(f"{site.url}/other")
+    until(keeping, lambda: len(site.received) == 2)  # the page kept for Back holds nothing up
+    wait(keeping, "async () => saving.idle()")
+    back(keeping, site)
+    keeping.wait_for_function("() => window.saving && window.saved")
+    keeping.wait_for_timeout(1500)
+    assert keeping.evaluate("saving.unsaved()") == [] and keeping.evaluate("saving.idle()")
+    assert len({payload["client_id"] for payload in site.sent("/api/level")}) == 1
 
 
 # ---------------------------------------------------------------- taps
@@ -1210,6 +1544,19 @@ def test_a_refused_tap_tells_the_app_also_from_the_message(page, site):
     toast.get_by_role("button", name="Try again").click()
     wait(page, "async () => window.saved.length === 1")
     assert page.evaluate("window.saved") == ["milk: Gone. [milk false]"]
+
+
+def test_a_refusal_toast_stays_through_the_redraw_after_it(page, site):
+    site.script = [(409, {"error": "It is no longer on the list."})]
+    page.evaluate("void tap('milk')")
+    toast = page.locator("#request-feedback .toast--error")
+    expect(toast).to_contain_text("It is no longer on the list.")
+    # What ui.js does at the end of any request that succeeded, such as the redraw.
+    page.evaluate("""() => document.body.dispatchEvent(new CustomEvent('htmx:afterRequest',
+      { bubbles: true, detail: { elt: document.body, successful: true, failed: false, xhr: { status: 200, getResponseHeader: () => null } } }))""")
+    expect(toast).to_contain_text("It is no longer on the list.")
+    toast.get_by_role("button").click()
+    expect(toast).to_have_count(0)
 
 
 def test_a_tap_clears_the_unsaved_value_under_its_key(page, site):
@@ -1419,6 +1766,47 @@ def test_an_htmx_button_is_checked_too(page, site):
     page.wait_for_selector("#done")
     assert [path for path, _ in site.received] == ["/hx-button"]
     expect(page.locator("#request-feedback")).not_to_contain_text("Not saved")
+
+
+def test_two_writes_not_saved_keep_a_message_each(page, site):
+    page.on("dialog", lambda dialog: dialog.accept())
+    site.healthy = False
+    page.fill("#memo", "m")
+    page.click("#hx-go")
+    toasts = page.locator("#request-feedback .toast--error")
+    expect(toasts).to_have_count(1)
+    page.click("#hx-button")
+    expect(toasts).to_have_count(2)
+    page.click("#hx-button")  # pressed again, a write replaces its own message only
+    expect(page.locator("#request-feedback")).to_contain_text("Connecting...")
+    expect(page.locator("#request-feedback")).not_to_contain_text("Connecting...")
+    expect(toasts).to_have_count(2)
+    site.healthy = True
+    toasts.first.get_by_role("button", name="Try again").click()
+    until(page, lambda: len(site.received) == 1)
+    expect(toasts).to_have_count(1)
+    toasts.get_by_role("button", name="Try again").click()
+    until(page, lambda: len(site.received) == 2)
+    expect(toasts).to_have_count(0)
+    page.wait_for_timeout(300)
+    assert site.received == [("/hx", {"memo": "m", "act": "go"}), ("/hx-button", {})]
+
+
+def test_two_writes_from_script_not_saved_keep_a_message_each(page, site):
+    # Without a source both come from <body>.
+    site.healthy = False
+    toasts = page.locator("#request-feedback .toast--error")
+    for count, path in enumerate(["/hx-one", "/hx-two"], 1):
+        page.evaluate("(path) => { htmx.ajax('POST', path, {target: '#answer'}); }", path)
+        expect(toasts).to_have_count(count)
+    site.healthy = True
+    toasts.first.get_by_role("button", name="Try again").click()
+    until(page, lambda: len(site.received) == 1)
+    expect(toasts).to_have_count(1)
+    toasts.get_by_role("button", name="Try again").click()
+    until(page, lambda: len(site.received) == 2)
+    expect(toasts).to_have_count(0)
+    assert [path for path, _ in site.received] == ["/hx-one", "/hx-two"]
 
 
 @pytest.mark.parametrize("gone, press", [("#hx-button", "#hx-button"), ("#plain", "#plain-keep")], ids=["htmx", "plain"])

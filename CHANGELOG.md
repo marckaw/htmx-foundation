@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.16.1 - 2026-12-27
+
+- **Behavior change**, `saving.js`: a send whose answer the page didn't hear, because the user left it, is taken up by the next page in view, under the same `client_id`, until 30 seconds after the press (`limits.total`). It shows there like any send, and a form refilled with it clears once it is saved. Before, the next page said "Not saved" and sent nothing, also where the server had saved it. Opened after the 30 seconds nothing changes: "Not saved", with Try again. An app needs no code change, but its tests of a page closed during a send do.
+- `saving.js`: a value sent as its page was left (`keepalive: true`) is no longer lost when the server is away. The browser drops an IndexedDB write whose page has gone; the entry now stands in `localStorage` until IndexedDB has it. This also covers a press followed at once by leaving.
+- `saving.js`: a `keepalive` send that fails on a page that stays is retried when the page is back in view, until the 30 seconds are up. Before, it was one attempt.
+- `saving.js`: attempts under one key no longer overlap between tabs, and a tab sends no entry that another has settled or replaced.
+- `saving.js`: Back to a page left during a send no longer shows the sent text again in an empty form.
+- `saving.js`: a send that the next page goes on with and the server refuses stays on the device as "Not saved: the server refused it", for its own page to show, beside the toast with the error.
+- `ui.js`: when several writes under the connection check fail, each keeps its own "Not saved" toast and Try again. Before, a second one with the same words took the first away, so one unsaved change went unmentioned.
+- `saving.js`: the toast of a refused save or tap now stays until it is closed. Before, the next successful request cleared it, so an app that redraws after a refusal showed the reason for a moment only.
+
 ## v0.16.0 - 2026-12-26
 
 **Incompatible:** the offline write queue is gone. A save that can't reach the server is retried while the page is open, then the user is told; nothing is queued or sent later. Old queue databases on a device are neither read nor deleted, so open each app online once on every device before the upgrade is deployed.
