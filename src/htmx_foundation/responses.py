@@ -8,6 +8,9 @@ from urllib.parse import urlsplit
 from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response
 
+# Set to "1" by an app's session gate on its `/healthz` answer to a request without a login; saving.js reads it.
+LOGGED_OUT_HEADER = "X-Logged-Out"
+
 
 def is_htmx(request: Request) -> bool:
     headers = getattr(request, "headers", None)  # unit tests call handlers with a bare request object
@@ -58,6 +61,23 @@ def safe_return_path(value: str, prefixes: tuple[str, ...], default: str) -> str
     if any(prefix == "/" or parts.path == prefix or parts.path.startswith(prefix + "/") for prefix in prefixes):
         return value
     return default
+
+
+def login_return_path(request: Request) -> str:
+    """The `next` for the login page a request without a session is sent to. A read returns to itself, with its
+    query. A write returns to the page its form was on, from the `Referer` if that is on this host, else to "/":
+    the write's own address may take POST only."""
+    if request.method in ("GET", "HEAD"):
+        value = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+    else:
+        try:
+            page = urlsplit(request.headers.get("Referer", ""))
+        except ValueError:
+            return "/"
+        if page.netloc.lower() != request.headers.get("Host", "").lower():
+            return "/"
+        value = page.path + (f"?{page.query}" if page.query else "")
+    return safe_return_path(value, ("/",), "/")
 
 
 def logged_out_response(request: Request) -> Response:

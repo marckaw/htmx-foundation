@@ -200,8 +200,10 @@ All are dependency-free and use delegated events, so HTMX-replaced fragments nee
     load-time `scrollIntoView` of your own should check it. Don't call `scrollTo` or `scrollIntoView` from click
     handlers, or use `hx-swap` `show:`.
   - Resume reload: a page hidden for 10 minutes or more reloads when it becomes visible again, unless the browser is
-    offline, the page did not load as a 200, an element has `data-no-resume-reload`, or a form field was edited. Otherwise
-    it fires `app:visible` on `body`.
+    offline, the page did not load as a 200, an element has `data-no-resume-reload`, a form field was edited, or a tap,
+    a checked htmx write or a plain form's connection check is still under way (not the plain form's own POST after the check:
+    that is the browser's navigation). The "Not saved" of a tap or of an htmx or plain-form write has that attribute
+    while its Try again shows. A page that does not reload fires `app:visible` on `body`.
   - `window.ui.unsavedInput()` is that "edited" check, for an app's own reload or leave guard: true when any `input`,
     `textarea` or `select` on the page, inside a form or not, differs from what it loaded with (hidden fields and buttons
     don't count). A value a script sets counts as an edit.
@@ -247,8 +249,8 @@ saving.refresh = () => {};                  // the app's redraw of what a lost a
 
 - **The server** takes the body as JSON with a `client_id` and answers 2xx `{"ok": true}`. A repeat of an id must
   change nothing. A 4xx with `{"error": "..."}` is a refusal: the message is shown (a toast stays until it is closed)
-  and the entry forgotten. A 401 or a redirect to `/login` reads "you're logged out", with a "Log in" that returns to
-  the page (a link in a form's message, a button in a toast). Everything else is tried again.
+  and the entry forgotten. A 401 or a redirect to `/login` reads "you're logged out", with a "Log in" (below; a link in
+  a form's message, a button in a toast). Everything else is tried again.
 - **`adds: true`:** the body is built once, at the press, and Try again sends that id and body; from "Connecting..."
   on the fields are locked. **`adds: false`:** the fields stay open, and Try again sends what they hold then, with a new
   id if that differs. After a save only fields that still hold what was sent are cleared. While an added entry is
@@ -278,11 +280,12 @@ saving.refresh = () => {};                  // the app's redraw of what a lost a
   entry reads "Not saved" and waits for a press. Attempts under one key never overlap, also between tabs, and a newer
   entry under the key replaces the older one everywhere.
 - **After a reload** `form` refills the fields and shows the message, and fires `saving:restored` (`detail`: the body)
-  on the form. This comes shortly after `form` returns, once the store has been read; a press before that waits for it.
+  on the form. It refills the named fields; any other is the app's, from that body. This comes shortly after `form`
+  returns, once the store has been read; a press before that waits for it.
   Text typed meanwhile stays: the message then names the entry, and a press tries that one first. A box outside a form is the app's to refill: `unsaved(prefix, place)` calls `place(entry)`, which fills
   the box and returns `{notice, saved, refused, discarded}` (and `body`, a function, where Try again should read the
   box anew) to show the entry there. After a swap, entries this page holds are placed before the call returns; at a
-  page load they follow once the store has been read, so `place` must keep text typed in the box meanwhile. Every other page shows one line, with a link, in the shell's `#save-status`. A page without the shell adds `<p id="save-status" class="shell-note" role="status" hidden></p>`.
+  page load they follow once the store has been read, so `place` must keep text typed in the box meanwhile. Every other page but the login's (`/login`) shows one line in the shell's `#save-status`, with a link that opens the entry's page in a new tab. A page without the shell adds `<p id="save-status" class="shell-note" role="status" hidden></p>`.
 - **`keepalive: true`** (a page being hidden) makes its first attempt at the same moment as the write to the store: the
   page may not live long enough to wait for it. The rest is as for any send: no further attempt while the page is hidden.
 - **`refresh`** is called once, after a tap failed or an entry was discarded, at the next `online` event, return to the
@@ -298,6 +301,18 @@ login. Browser validation and `confirm` or `hx-confirm` come first. Without an a
 notice is its own). Writes that failed one after the other keep a toast each. If a redraw took the
 form or button away meanwhile, a toast says it was not saved. The write itself is never repeated: it has no client id. `saving.*` sends, polls, `ui.refetch` and `/login` are not checked.
 
+**After the login has expired** a write would be refused, and a plain form's text lost on the way to the login page. So
+the app's session gate sets the header `X-Logged-Out: 1` (`responses.LOGGED_OUT_HEADER`) on its `/healthz` answer to a
+request without a login, and leaves status and body as they are. The shared modules `auth_middleware` and `auth` do; an
+app with its own gate sets it itself. Nothing is sent then: the message says "you're logged out", with "Log in" and Try
+again. A page that needs no login but holds a write form would be held back while logged out.
+
+**"Log in"**, in every message of `saving.js` and `ui.js`, opens a new tab, so the page, its message and its Try again
+stay; the message ends "Log in, then come back here and try again." Its `next` is `logged-in.html`, a packaged page
+beside the scripts that says to close the tab and go back: a second copy of the page could send an older value over a
+newer one, or one write twice. The app serves it with Foundation's other files, without a login, and its login takes a
+path of its own as `next`.
+
 A connection lost while a plain form's own POST is out is the worker's part (PWA rules, 4).
 
 ## Server answers
@@ -310,6 +325,9 @@ A connection lost while a plain form's own POST is out is the worker's part (PWA
 - `rejected_response(message)`: a 400 that is shown as its own error toast.
 - `logged_out_response(request)`: for an htmx request with no valid session, a toast and no swap. A write answers 401
   and says it wasn't saved; a read answers 286, which stops a poll.
+- `LOGGED_OUT_HEADER`: what a session gate sets on `/healthz` without a login ("Saving", "Every other write").
+- `login_return_path(request)`: the `next` for the login page. A GET or HEAD returns to itself; any other method to the
+  page of its `Referer`, if that is on this host, else to `/`.
 - `safe_return_path(value, prefixes, default)`: `value` if it is a same-origin path under one of `prefixes` (`"/"` allows
   any), else `default`: for a `next` after login.
 
@@ -320,7 +338,7 @@ keep it honest.
 
 0. `pwa-register.js` registers `/sw.js`, so serve your worker at that URL (a route that returns the file with
    `Service-Worker-Allowed: /` if it lives under `/static`).
-1. Precache every packaged static file at its versioned URL, for example `/static/js/ui.js?v=0.9.1` (the list is
+1. Precache every packaged static file at its versioned URL, for example `/static/js/ui.js?v=0.17.0` (the list is
    `htmx_foundation.static_paths()`), and your own HTMX copy. Do not rely on a CDN for a core script.
 2. Declare a cache version the command can bump: `const CACHE_NAME = "app-shell-v7";` or `const VERSION = "v7";`.
 3. Handle the claim request, or recovery after a first load does nothing:
@@ -329,7 +347,7 @@ keep it honest.
    drops packets otherwise holds a cached page for minutes. `sw-pages.js` does both:
 
    ```js
-   importScripts("/static/js/sw-pages.js?v=0.16.1");
+   importScripts("/static/js/sw-pages.js?v=0.17.0");
    const pages = self.foundationPages.create({cacheName: PAGES_CACHE, offlineUrl: OFFLINE_URL});
    self.addEventListener("fetch", (event) => {
      if (pages.handle(event)) return;  // before any return for a method other than GET

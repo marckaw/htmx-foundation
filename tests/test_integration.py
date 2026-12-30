@@ -28,6 +28,7 @@ def test_packaged_files_are_served_from_an_empty_static_dir(client):
     assert response.status_code == 200
     assert response.content == (assets.STATIC_DIR / "js/ui.js").read_bytes()
     assert client.get("/static/css/foundation.css").status_code == 200
+    assert client.get("/static/logged-in.html").headers["content-type"].startswith("text/html")
 
 
 def test_every_packaged_file_is_served(client):
@@ -104,7 +105,7 @@ def test_foundation_assets_lists_every_packaged_script_and_the_stylesheet(templa
     tags = templates.env.globals["foundation_assets"]()
     version = htmx_foundation.__version__
     for path in assets.static_paths():
-        assert (f'"/static/{path}?v={version}"' in tags) == (path not in assets.WORKER_SCRIPTS), path
+        assert (f'"/static/{path}?v={version}"' in tags) == (path not in assets.WORKER_SCRIPTS + assets.PAGES), path
     assert tags.index("foundation.css") < tags.index("pwa-register.js")
     assert '<script src="/static/js/ui.js?v=%s" defer>' % version in tags
     assert '<script src="/static/js/menu.js?v=%s">' % version in tags

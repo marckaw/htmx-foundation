@@ -69,3 +69,33 @@ def test_logged_out_response(method, status, lost):
     assert answer.headers["X-UI-Partial"] == "1"
     toast = json.loads(answer.headers["HX-Trigger"])["notify"]
     assert toast["error"] is True and ("so this wasn't saved" in toast["value"]) == lost
+
+
+def sent(method, target="/x", referer=None, host="app.example:8443"):
+    path, _, query = target.partition("?")
+    headers = [(b"host", host.encode())] + ([(b"referer", referer.encode())] if referer else [])
+    return Request({"type": "http", "method": method, "path": path, "headers": headers, "query_string": query.encode()})
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+def test_login_return_path_of_a_read_is_its_own_address(method):
+    asked = sent(method, "/list?month=2&x=a%20b", referer="https://app.example:8443/other")
+    assert responses.login_return_path(asked) == "/list?month=2&x=a%20b"
+    assert responses.login_return_path(sent(method, "//evil.example")) == "/"
+
+
+@pytest.mark.parametrize("referer, path", [
+    ("https://app.example:8443/list?month=2&x=a%20b#add", "/list?month=2&x=a%20b"),
+    ("https://APP.example:8443/list", "/list"),
+    ("https://app.example:8443/", "/"),
+])
+def test_login_return_path_of_a_write_is_the_page_its_form_was_on(referer, path):
+    assert responses.login_return_path(sent("POST", "/list/add?q=1", referer=referer)) == path
+
+
+@pytest.mark.parametrize("referer", [
+    None, "https://other.example:8443/list", "https://app.example/list", "https://app.example:9/list",
+    "https://app.example:8443//evil.example", "https://app.example:8443", "/list", "http://[",
+])
+def test_login_return_path_of_a_write_from_nowhere_on_this_site_is_the_home_page(referer):
+    assert responses.login_return_path(sent("POST", "/list/add", referer=referer)) == "/"

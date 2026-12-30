@@ -11,6 +11,7 @@
     closed: "the app closed before the server answered", was_out: "you were logged out",
     unseen: "the server refused it", // on a page that doesn't show the entry
   };
+  const COME_BACK = "Log in, then come back here and try again."; // under a "Log in" that opened a new tab
   const jobs = new Map(); // key -> job being sent, or not saved, on this page
   const failedTaps = new Map(); // key -> tap that went back
   const registered = new WeakSet(); // forms
@@ -20,8 +21,15 @@
   let sends = 0; // numbers the jobs: a toast names the first one tapped, not the first one to fail
   let stale = false; // the page may differ from the server: an answer was lost, or an entry was discarded
 
-  const loginUrl = () => `/login?next=${encodeURIComponent(location.pathname + location.search + location.hash)}`;
-  const login = () => ({ label: "Log in", href: loginUrl(), onClick: () => location.assign(loginUrl()) });
+  // "Log in" opens a new tab, so the page, its text and its Try again stay. The login ends there on a page without a
+  // form, served beside this script: a second copy of the page could send an older value over a newer one, or one write
+  // twice.
+  const script = new URL(document.currentScript.src);
+  const loggedIn = new URL(`../logged-in.html${script.search}`, script);
+  const loginUrl = `/login?next=${encodeURIComponent(loggedIn.pathname + loggedIn.search)}`;
+  const login = { label: "Log in", href: loginUrl, target: "_blank", keep: true,
+    onClick: () => window.open(loginUrl, "_blank", "noopener") };
+  const comeBack = (reason) => (reason === "login" ? ` ${COME_BACK}` : "");
 
   // ---- the retry loop ----
 
@@ -58,6 +66,10 @@
     return last;
   }
 
+  // A refused write, the login page in place of an answer, or `/healthz` saying so (responses.LOGGED_OUT_HEADER).
+  const loggedOut = (response) => response.status === 401 || response.headers.has("X-Logged-Out")
+    || (response.redirected && new URL(response.url).pathname === "/login");
+
   async function post(job, signal) {
     const response = await fetch(job.url, {
       method: "POST", signal, keepalive: job.keepalive,
@@ -65,7 +77,7 @@
       body: JSON.stringify({ ...job.body, client_id: job.id }),
     });
     const { status } = response;
-    if (status === 401 || (response.redirected && new URL(response.url).pathname === "/login")) return { kind: "login" };
+    if (loggedOut(response)) return { kind: "login" };
     if (status === 408) return { kind: "offline" };
     if (status === 429 || status >= 500 || response.redirected) return { kind: "server" };
     // A body that stops half way is a lost connection; one that is not JSON is an answer.
@@ -76,11 +88,13 @@
     return { kind: "refused", error: answer?.error || detail || "The server refused it." };
   }
 
-  // For ui.js's connection check: resolves to {kind: "ok"} once the server answers.
+  // For ui.js's connection check: resolves to {kind: "ok"} once the server answers, or to {kind: "login"} where the
+  // answer says the user is logged out.
   function reach(onSlow) {
     const timer = setTimeout(onSlow, limits.notice);
     return retry(() => timed(async (signal) => {
       const response = await fetch("/healthz", { cache: "no-store", signal });
+      if (loggedOut(response)) return { kind: "login" };
       return { kind: response.ok ? "ok" : "server" };
     })).finally(() => clearTimeout(timer));
   }
@@ -291,11 +305,13 @@
   function fill(notice, text, actions = []) {
     const words = document.createElement("span");
     words.textContent = text;
-    notice.replaceChildren(words, ...actions.map(({ label, href, onClick }) => {
+    notice.replaceChildren(words, ...actions.map(({ label, href, target, onClick }) => {
       const control = document.createElement(href ? "a" : "button");
       control.textContent = label;
-      if (href) control.href = href;
-      else {
+      if (href) {
+        control.href = href;
+        if (target) Object.assign(control, { target, rel: "noopener" });
+      } else {
         control.type = "button";
         control.className = "secondary compact";
         control.addEventListener("click", onClick);
@@ -308,13 +324,14 @@
   }
 
   // In the entry's own place (`notice`), else in a toast without a close button: closing it would hide an entry
-  // that is still unsaved.
-  function show(job, text, actions = []) {
+  // that is still unsaved. `last`: a sentence that ends the message, also after the entry's name.
+  function show(job, text, actions = [], last = "") {
     if (job.toast) window.ui.dismiss(job.toast);
     job.toast = null;
-    if (job.options.notice) fill(job.options.notice, text, actions);
+    const ended = (words) => (last ? words.replace(/\.?$/, ".") + last : words);
+    if (job.options.notice) fill(job.options.notice, ended(text), actions);
     else if (text) {
-      job.toast = window.ui.notify(actions.length ? `${text} ${job.label}` : text,
+      job.toast = window.ui.notify(ended(actions.length ? `${text} ${job.label}` : text),
         { error: actions.length > 0, sticky: true, close: false, actions });
     }
   }
@@ -330,7 +347,8 @@
       { label: "Discard", onClick: () => discard(job) },
     ];
     const what = job.apart && job.adds ? ` ${job.label}` : ""; // the form shows something else
-    show(job, `Not saved: ${REASONS[job.reason]}.${what}`, job.reason === "login" ? [login(), ...actions] : actions);
+    show(job, `Not saved: ${REASONS[job.reason]}.${what}`,
+      job.reason === "login" ? [login, ...actions] : actions, comeBack(job.reason));
   }
 
   function renderTaps() {
@@ -346,8 +364,9 @@
       taps.forEach((job) => start(job));
     };
     const actions = [{ label: "Try again", onClick: resend }];
-    tapToast = window.ui.notify(`Not saved: ${REASONS[reason]}. ${taps[0].label}${more} went back.`,
-      { error: true, sticky: true, actions: reason === "login" ? [login(), ...actions] : actions });
+    tapToast = window.ui.notify(`Not saved: ${REASONS[reason]}. ${taps[0].label}${more} went back.${comeBack(reason)}`,
+      { error: true, sticky: true, actions: reason === "login" ? [login, ...actions] : actions });
+    tapToast.dataset.noResumeReload = ""; // a tap is not remembered: ui.js's resume reload would lose it
     tapToast.querySelector("[data-toast-close]")?.addEventListener("click", () => {
       failedTaps.clear();
       tapToast = null;
@@ -364,7 +383,8 @@
   let lineAgain = null;
   async function line() {
     const status = document.getElementById("save-status");
-    if (!status) return;
+    // Not on the login's own page: its "Open" would lead the tab that "Log in" opened to the copy it must not have.
+    if (!status || location.pathname === "/login") return;
     const busy = await underWay();
     const all = (await stored()).filter(({ key }) => !jobs.has(key));
     const pending = all.filter((entry) => live(entry) || busy.has(LOCK + entry.key));
@@ -376,7 +396,7 @@
     }
     if (!others.length) return fill(status, [...jobs.values()].some((job) => job.loose && job.slow) ? "Connecting..." : "");
     const more = others.length > 1 ? ` and ${others.length - 1} more` : "";
-    fill(status, `Not saved: ${others[0].label}${more}.`, [{ label: "Open", href: others[0].page }]);
+    fill(status, `Not saved: ${others[0].label}${more}.`, [{ label: "Open", href: others[0].page, target: "_blank" }]);
   }
 
   // ---- jobs ----
@@ -565,6 +585,8 @@
   }
 
   const tap = (options) => send({ ...options, tap: true });
+  // Whether a tap is still being sent: only this page holds it, so ui.js's resume reload waits.
+  const tapping = () => [...jobs.values()].some((job) => job.tap && job.state === "sending");
 
   // A job for an entry another page left on the device. While its time lasts it is sent on, as if this page had been
   // open since the press; after that it waits for one. `loose`: nothing on this page shows it but the shell's line.
@@ -678,7 +700,8 @@
     return new Promise((resolve) => { waiters.push(resolve); settle(); });
   }
 
-  window.saving = { form, tap, send, unsaved, idle, reach, say: fill, limits, refresh: null };
+  window.saving = { form, tap, send, unsaved, idle, tapping, reach, say: fill, login, reasons: REASONS,
+    comeBack: COME_BACK, limits, refresh: null };
 
   document.addEventListener("htmx:afterSettle", () => {
     for (const job of jobs.values()) if (job.tap && job.state === "sending") job.options.paint(job.options.to);

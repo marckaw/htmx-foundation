@@ -50,7 +50,8 @@
   }
   // notify(message, {error, undo, actions, sticky, close}): errors stay until dismissed (x) or a later
   // request succeeds; confirmations fade after 4s, or 8s when they offer Undo
-  // (a path that is POSTed with htmx). `actions` adds buttons ({label, onClick, secondary}).
+  // (a path that is POSTed with htmx). `actions` adds buttons ({label, onClick, secondary, keep}); pressing one closes
+  // the toast unless it has `keep`.
   // A `sticky` toast stays: an error through later successful requests, a confirmation without
   // fading or giving way to the next one. `close: false` leaves out the x and keeps the toast
   // when another has the same text: closing it would hide something that is still unsaved.
@@ -74,7 +75,7 @@
         button.type = 'button';
         button.className = action.secondary ? 'secondary compact' : 'compact';
         button.textContent = action.label;
-        button.addEventListener('click', () => { removeToast(toast); action.onClick?.(); });
+        button.addEventListener('click', () => { if (!action.keep) removeToast(toast); action.onClick?.(); });
         buttons.append(button);
       }
       if (undo) {
@@ -792,12 +793,20 @@
   });
 
   // Connection check: a plain POST form leaves the page, so without a connection the browser would show its own
-  // error page, and an htmx write has no time limit. Before either, saving.js asks /healthz until the server
-  // answers; then the write is sent once, as it was pressed. The write itself is never repeated: it has no client
-  // id. Fields stay open meanwhile, and nothing is remembered: nothing was sent.
+  // error page, and an htmx write has no time limit. After the login has expired, a plain form's text would be lost
+  // on the way to the login page. So before either, saving.js asks /healthz until the server answers, which also
+  // says whether the user is still logged in; then the write is sent once, as it was pressed. The write itself is
+  // never repeated: it has no client id. Fields stay open meanwhile, and nothing is remembered: nothing was sent.
   const checking = new WeakMap(); // form, else element -> the writes being checked
   const unsent = new WeakMap(); // the same -> a Map: write -> removes its message
   const passing = new WeakSet(); // forms being submitted after their check
+  // Checks under way and checked htmx writes not yet answered: the resume reload waits for them. A plain form's own
+  // POST is the browser's navigation, whose end no script hears, so it is not counted.
+  let underWay = 0;
+  // From htmx:beforeSend. Counted only once send() has run, after which loadend comes however the request ends.
+  function countSend({ detail: { xhr } }) {
+    xhr.addEventListener('loadstart', () => { underWay += 1; xhr.addEventListener('loadend', () => { underWay -= 1; }); });
+  }
   // `send` returns false when a redraw during the check took the form or button away: then nothing was sent.
   async function check(scope, key, form, send) {
     const keys = checking.get(scope) || new Set();
@@ -812,16 +821,21 @@
       clear();
       if (notice) {
         window.saving.say(notice, text, actions);
+        // The resume reload would take a failed write's message and its Try again, the last control, without a trace.
+        if (actions.length) notice.lastElementChild.dataset.noResumeReload = '';
         messages.set(key, () => window.saving.say(notice, ''));
       } else {
         const failed = actions.length > 0;
         const toast = notify(text, { error: failed, sticky: true, close: failed, actions });
         toast._keep = failed; // another write's message has the same words
+        toast.toggleAttribute('data-no-resume-reload', failed); // as above
         messages.set(key, () => removeToast(toast));
       }
     };
     clear();
+    underWay += 1;
     const { kind } = await window.saving.reach(() => say('Connecting...'));
+    underWay -= 1;
     keys.delete(key);
     clear();
     if (kind === 'ok') {
@@ -829,8 +843,14 @@
         notify('Not saved: the page was updated meanwhile. Please try again.', { error: true, sticky: true });
       }
     } else {
-      say(`Not saved: ${kind === 'offline' ? 'no connection' : 'the server has a problem'}.`,
-        [{ label: 'Try again', onClick: () => check(scope, key, form, send) }]);
+      const actions = [{ label: 'Try again', onClick: () => check(scope, key, form, send) }];
+      let text = `Not saved: ${window.saving.reasons[kind]}.`;
+      if (kind === 'login') {
+        // A new tab: the text stays here, under the login.
+        text += ` ${window.saving.comeBack}`;
+        actions.unshift(window.saving.login);
+      }
+      say(text, actions);
     }
   }
   // Whether a write to `url` is one to check.
@@ -884,7 +904,9 @@
       if (!elt.isConnected) return false;
       // htmx forgets the pressed button when it loses the focus, and then leaves out its name and value.
       if (submitter?.name) submitter.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      elt.addEventListener('htmx:beforeSend', countSend);
       issueRequest(true)?.catch?.(() => {});
+      elt.removeEventListener('htmx:beforeSend', countSend);
     });
   });
 
@@ -926,7 +948,8 @@
   // Reopening an installed app shows the page it last had, however old. A page hidden
   // for RESUME_RELOAD_MS reloads on return, unless the browser is offline, the page did not load
   // as a 200 (a reload would resubmit a POST or replay an error), an element carries
-  // `data-no-resume-reload`, or a form field differs from its loaded value.
+  // `data-no-resume-reload` (as a "Not saved" with Try again does, here and a tap's in saving.js), a tap or a checked
+  // write is still being sent, or a form field differs from its loaded value.
   const RESUME_RELOAD_MS = 10 * 60 * 1000;
   let hiddenAt = null;
   function noteHidden() {
@@ -969,6 +992,7 @@
     hiddenAt = null;
     if (away < RESUME_RELOAD_MS || navigator.onLine === false || !loadedOk()) return false;
     if (document.querySelector('[data-no-resume-reload]') || unsavedInput()) return false;
+    if (underWay || window.saving?.tapping()) return false;
     location.reload();
     return true;
   }

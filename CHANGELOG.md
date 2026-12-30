@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.17.0 - 2026-12-30
+
+A plain form sent after the login expired no longer loses its text, and no "Log in" or "Open" in a message leaves the
+page any more. **For plain forms and htmx writes an app needs the new session gate as well:** the shared module
+`auth_middleware` or `auth`, or its own gate setting `responses.LOGGED_OUT_HEADER` on `/healthz` (README, "Every other
+write").
+
+- `ui.js`: the connection check also learns that the login is gone. The plain form or htmx write is then not sent; the
+  message says "you're logged out", with "Log in" and "Try again". Before, a plain form went to the login page and its
+  text was lost, and an htmx write was refused with a toast. An app's own reaction to a refused htmx write
+  (`htmx:responseError` and the like) no longer runs for an expired login, and its tests that wait for the 401 must wait
+  for the message.
+- `saving.js`: `saving.reach` has a new result, `{kind: "login"}`: an app that calls it must handle it. A send also
+  takes `X-Logged-Out` as logged out. New `saving.login` (the "Log in" action), `saving.reasons` and `saving.comeBack`.
+- **Behavior change**, "Log in" in every message of `saving.js` and `ui.js`: it opens a new tab, the page and its "Try
+  again" stay, and the message says to come back. After the login the new tab shows the new packaged page
+  `static/logged-in.html` ("Close this tab"), never a second copy of the form. Before, a saving form's or tap's "Log in"
+  opened in place, and text the device didn't hold was lost. `adopt` adds the page to the worker's precache list. An
+  app's test that presses "Log in" must follow the new tab.
+- **Behavior change**, `saving.js`: "Open" in the shell's "Not saved" line opens a new tab, and `/login` shows no such
+  line. An app's test that presses "Open" must follow the new tab.
+- `ui.js`: a `notify` action with `keep: true` leaves the toast when pressed.
+- **Behavior change**, resume reload: a page hidden for 10 minutes no longer reloads while a tap or a checked
+  htmx write is still being sent, while an htmx or plain-form write is being checked, or while a "Not saved" with "Try
+  again" shows. Before, the reload lost it without a trace.
+- New `responses.LOGGED_OUT_HEADER` and `responses.login_return_path(request)`, which the new gates import. A write
+  refused with a 303 to the login now returns to the form's page, not to the write's address, which may take POST only.
+
 ## v0.16.1 - 2026-12-27
 
 - **Behavior change**, `saving.js`: a send whose answer the page didn't hear, because the user left it, is taken up by the next page in view, under the same `client_id`, until 30 seconds after the press (`limits.total`). It shows there like any send, and a form refilled with it clears once it is saved. Before, the next page said "Not saved" and sent nothing, also where the server had saved it. Opened after the 30 seconds nothing changes: "Not saved", with Try again. An app needs no code change, but its tests of a page closed during a send do.

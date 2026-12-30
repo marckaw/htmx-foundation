@@ -9,14 +9,15 @@ import subprocess
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 from playwright.sync_api import Error, expect, sync_playwright
 
 import htmx_foundation
+from htmx_foundation import responses
 from htmx_foundation.testing.pwa_lifecycle import wait
-from test_foundation import HTMX
+from test_foundation import AWAY, HTMX
 
 pytestmark = pytest.mark.browser
 
@@ -88,7 +89,8 @@ MAIN = """
 
 class Site:
     """Records every POST. `script` holds one answer per request, then "ok": (status, body), "ok", "drop" (the
-    connection closes), "lose" (recorded, then the connection closes) or "hold" (answered when `gate` is set)."""
+    connection closes), "lose" (recorded, then the connection closes), "stay" (204, so a plain form's page stays) or "hold" (answered when `gate`
+    is set)."""
 
     def __init__(self):
         self.received: list[tuple[str, dict]] = []
@@ -96,11 +98,14 @@ class Site:
         self.gate = Event()
         self.healthy = True
         self.health_requests = 0
-        self.logged_in = True
+        self.health = None  # (status, headers), in place of /healthz's own answer
+        self.logged_in = True  # False: /api answers 401, and /healthz carries the header of the app's gate
         self.stamp = 0
         self.main = MAIN
         self.html_attribute = ""
         self.cache_control = "no-store"
+        self.static, self.version = "/static", ""  # where a page takes Foundation's files from, and their "?v="
+        self.login_in_shell = False  # True: /login is a page with the shell's scripts and line, as some apps' is
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler())
         self.server.daemon_threads = True
         Thread(target=self.server.serve_forever, daemon=True).start()
@@ -133,14 +138,16 @@ class Site:
                 self.wfile.write(body)
 
             def page(self, main):
+                html = PAGE.replace("/static/", f"{site.static}/").replace('.js" defer', f'.js{site.version}" defer')
                 return self.send(200, "text/html",
-                                 PAGE.replace("__MAIN__", main).replace("__HTML__", site.html_attribute))
+                                 html.replace("__MAIN__", main).replace("__HTML__", site.html_attribute))
 
             def do_GET(self):
                 url = urlsplit(self.path)
-                if url.path.startswith("/static/"):
-                    asset = htmx_foundation.STATIC_DIR / url.path.removeprefix("/static/")
-                    return self.send(200, "text/css" if asset.suffix == ".css" else "text/javascript", asset.read_bytes())
+                if url.path.startswith(f"{site.static}/"):
+                    asset = htmx_foundation.STATIC_DIR / url.path.removeprefix(f"{site.static}/")
+                    kind = {".css": "text/css", ".html": "text/html"}.get(asset.suffix, "text/javascript")
+                    return self.send(200, kind, asset.read_bytes())
                 if url.path == "/htmx.js":
                     return self.send(200, "text/javascript", HTMX.read_bytes())
                 if url.path == "/healthz":
@@ -148,7 +155,12 @@ class Site:
                     if not site.healthy:
                         self.close_connection = True
                         return None
-                    return self.send(200, "text/plain", "ok")
+                    if site.health:
+                        return self.send(site.health[0], "text/plain", "", site.health[1])
+                    gate = None if site.logged_in else {responses.LOGGED_OUT_HEADER: "1"}
+                    return self.send(200, "text/plain", "ok", gate)
+                if url.path == "/login" and site.login_in_shell:
+                    return self.page("<h1>Log in</h1>")
                 if url.path == "/login":
                     back = parse_qs(url.query).get("next", ["/"])[0]
                     return self.send(200, "text/html",
@@ -179,6 +191,8 @@ class Site:
                 if answer == "lose":
                     self.close_connection = True
                     return None
+                if answer == "stay":
+                    return self.send(204, "text/plain", "")
                 if path.startswith("/hx"):
                     return self.send(200, "text/html", f"<p id='done'>done {len(site.received)}</p>",
                                      {"HX-Trigger": '{"notify": {"value": "Done", "undo": "/undo"}}'}
@@ -588,14 +602,36 @@ def test_discard_asks_first(page, site):
     assert page.evaluate("saving.idle()")
 
 
-def test_another_page_shows_a_line_with_a_link_back(page, site, context):
+def test_another_page_shows_a_line_that_opens_the_entrys_page_in_a_new_tab(page, site, context):
     fail_add(page, site)
     page.goto(f"{site.url}/other")
     line = page.locator("#save-status")
     expect(line).to_contain_text("Not saved: Coffee $4.50.")
-    line.get_by_role("link", name="Open").click()
-    expect(message(page)).to_contain_text("Not saved: no connection.")
-    expect(line).to_be_hidden()
+    link = line.get_by_role("link", name="Open")
+    expect(link).to_have_attribute("target", "_blank")
+    expect(link).to_have_attribute("rel", "noopener")
+    with context.expect_page() as opened:
+        link.click()
+    tab = opened.value
+    expect(message(tab)).to_contain_text("Not saved: no connection.")
+    assert page.url == f"{site.url}/other"
+    expect(line).to_contain_text("Not saved: Coffee $4.50.")
+    tab.click("#add >> text=Try again")
+    wait(tab, "async () => window.saved.length === 1")
+    expect(line).to_be_hidden()  # saved over there: nothing left to open
+    assert len(site.sent("/api/add")) == 1
+
+
+def test_the_logins_own_page_offers_no_open(page, site):
+    """It stands in the tab that "Log in" opened, which must not be led to a second copy of the page."""
+    fail_add(page, site)
+    site.login_in_shell = True
+    page.goto(f"{site.url}/login")
+    page.wait_for_function("() => window.saving && window.saved")
+    page.wait_for_timeout(300)
+    expect(page.locator("#save-status")).to_be_hidden()
+    page.goto(f"{site.url}/other")
+    expect(page.locator("#save-status")).to_contain_text("Coffee")
 
 
 def test_another_tab_releases_what_is_discarded_or_saved_there(context, site):
@@ -692,18 +728,15 @@ def test_an_app_shows_a_remembered_entry_in_its_own_box(page, site):
     assert len(site.received) == before + 1
 
 
-@pytest.mark.parametrize("path", ["/?month=2", "/?month=2#add"], ids=["query", "hash"])
-def test_logged_out_then_in_returns_to_the_filled_form(context, site, path):
-    page = open_page(context, site, path)
+def test_a_page_opened_after_the_login_reads_you_were_logged_out(page, site):
     site.logged_in = False
     add(page)
-    page.click("#add >> text=Log in")
-    page.wait_for_url("**/login?next=*")
+    expect(message(page)).to_contain_text("Not saved: you're logged out.")
     site.logged_in = True
-    page.click("#in")
-    page.wait_for_url(site.url + path)
+    page.reload()
     expect(message(page)).to_contain_text("Not saved: you were logged out.")
     expect(message(page).get_by_role("link")).to_have_count(0)
+    expect(message(page)).not_to_contain_text("come back")
     assert page.input_value("#what") == "Coffee"
     page.click("#add >> text=Try again")
     wait(page, "async () => window.saved.length === 1")
@@ -917,7 +950,7 @@ def test_the_next_page_shows_a_send_as_any_page_does(page, site):
     assert page.evaluate("saving.idle()") and entry(page, "add") is None
 
 
-def test_a_refusal_the_next_page_gets_names_the_entry_and_keeps_the_text(page, site):
+def test_a_refusal_the_next_page_gets_names_the_entry_and_keeps_the_text(context, page, site):
     patient(page)
     site.script = ["hold", (409, {"error": "Too much."})]
     add(page)
@@ -926,7 +959,9 @@ def test_a_refusal_the_next_page_gets_names_the_entry_and_keeps_the_text(page, s
     expect(page.locator("#request-feedback")).to_contain_text("Coffee $4.50: Too much.")
     line = page.locator("#save-status")
     expect(line).to_contain_text("Not saved: Coffee $4.50.")
-    line.get_by_role("link", name="Open").click()
+    with context.expect_page() as opened:
+        line.get_by_role("link", name="Open").click()
+    page = opened.value  # the entry's own page, in a tab of its own
     expect(message(page)).to_contain_text("Not saved: the server refused it.")
     assert page.input_value("#what") == "Coffee" and len(site.received) == 2  # nothing without a press
     site.script = [(409, {"error": "Too much."})]
@@ -1441,6 +1476,117 @@ def test_closing_the_tap_message_drops_them_and_the_app_refreshes_on_return(page
     assert page.evaluate("window.refreshed") == 1
 
 
+def stays_after_ten_minutes_away(page):
+    page.evaluate("window.stayed = true")
+    page.evaluate(AWAY, 11)
+    page.wait_for_timeout(300)
+    assert page.evaluate("window.stayed === true"), "reloaded"
+
+
+def reloads_after_ten_minutes_away(page):
+    with page.expect_navigation():
+        page.evaluate(AWAY, 11)
+
+
+@pytest.mark.parametrize("end", ["sent", "closed"])
+def test_a_failed_taps_message_holds_off_the_resume_reload(page, site, end):
+    site.script = ["drop"] * 50
+    page.evaluate("void tap('milk')")
+    toast = page.locator("#request-feedback .toast")
+    expect(toast).to_contain_text("Not saved: no connection.")
+    stays_after_ten_minutes_away(page)
+    site.script = []
+    if end == "sent":
+        toast.get_by_role("button", name="Try again").click()
+        wait(page, "async () => window.saved.length === 1")
+    else:
+        toast.locator("[data-toast-close]").click()
+    reloads_after_ten_minutes_away(page)
+
+
+# A button without fields: nothing else on the page would hold the reload. Its message is in a toast, or in its form.
+BARE_BUTTONS = pytest.mark.parametrize("button, where", [
+    ("#hx-button", "#request-feedback .toast"), ("#bare-button", "#bare .save-notice"),
+], ids=["toast", "notice"])
+
+
+def open_with_a_bare_form(context, site):
+    site.main = MAIN + '''<form id="bare" method="post" action="/plain">
+      <button type="submit" id="bare-button">Clear</button><p data-save-notice hidden></p></form>'''
+    return open_page(context, site)
+
+
+@BARE_BUTTONS
+def test_a_button_that_could_not_send_holds_off_the_resume_reload(context, site, button, where):
+    page = open_with_a_bare_form(context, site)
+    site.healthy = False
+    page.click(button)
+    expect(page.locator(where)).to_contain_text("Not saved: no connection.")
+    stays_after_ten_minutes_away(page)
+    site.healthy, site.script = True, ["stay"]  # the page that sent stays, to be looked at
+    page.locator(where).get_by_role("button", name="Try again").click()
+    until(page, lambda: len(site.received) == 1)
+    expect(page.locator(where)).to_be_hidden()
+    reloads_after_ten_minutes_away(page)
+
+
+# Back after 10 minutes, a send's time is up: a reload before its message shows would lose it without a trace.
+def test_a_tap_still_retrying_holds_off_the_resume_reload(page, site):
+    patient(page)
+    site.script = ["drop"] * 1000
+    page.evaluate("void tap('milk')")
+    stays_after_ten_minutes_away(page)
+    toast = page.locator("#request-feedback .toast")
+    expect(toast).to_contain_text("Not saved: no connection.")
+    site.script = []
+    toast.get_by_role("button", name="Try again").click()
+    wait(page, "async () => window.saved.length === 1")
+    assert [p["id"] for p in site.sent("/api/tick")] == ["milk"]
+    reloads_after_ten_minutes_away(page)
+
+
+def test_a_tap_on_its_way_holds_off_the_resume_reload_until_it_is_saved(page, site):
+    patient(page)
+    site.script = ["hold"]
+    page.evaluate("void tap('milk')")
+    until(page, lambda: site.received)
+    stays_after_ten_minutes_away(page)
+    site.gate.set()
+    wait(page, "async () => window.saved.length === 1")
+    reloads_after_ten_minutes_away(page)
+
+
+@BARE_BUTTONS
+def test_a_write_still_being_checked_holds_off_the_resume_reload(context, site, button, where):
+    page = open_with_a_bare_form(context, site)
+    patient(page)
+    site.healthy = False
+    page.click(button)
+    expect(page.locator(where)).to_contain_text("Connecting...")
+    stays_after_ten_minutes_away(page)
+    expect(page.locator(where)).to_contain_text("Not saved: no connection.")
+    assert not site.received
+    site.healthy, site.script = True, ["stay"]
+    page.locator(where).get_by_role("button", name="Try again").click()
+    until(page, lambda: len(site.received) == 1)
+    expect(page.locator(where)).to_be_hidden()
+    reloads_after_ten_minutes_away(page)
+
+
+@pytest.mark.parametrize("end", ["saved", "dropped"])
+def test_a_checked_write_on_its_way_holds_off_the_resume_reload_until_it_ends(page, site, end):
+    site.script = ["hold"]
+    page.click("#hx-button")
+    until(page, lambda: site.received)
+    stays_after_ten_minutes_away(page)
+    if end == "saved":
+        site.gate.set()
+        page.wait_for_selector("#done")
+    else:
+        page.evaluate("htmx.trigger('#hx-button', 'htmx:abort')")
+    reloads_after_ten_minutes_away(page)
+
+
 def test_two_taps_under_one_key_keep_the_order_and_the_confirmed_state(page, site):
     site.script = ["hold"]
     page.evaluate("void tap('milk', true)")
@@ -1845,6 +1991,158 @@ def test_gets_and_saving_sends_are_not_checked(page, site):
     page.evaluate("void tap('milk')")
     wait(page, "async () => window.saved.length === 2")
     assert site.health_requests == 0
+
+
+COME_BACK = "Log in, then come back here and try again."
+LOGGED_OUT = f"Not saved: you're logged out. {COME_BACK}"
+LOGGED_IN = "You're logged in. Close this tab and go back to try again."
+
+
+def log_in_from(context, site, link_or_button, page="/static/logged-in.html"):
+    """Presses "Log in", which opens a tab of its own, and logs in there. The tab then holds no form."""
+    with context.expect_page() as opened:
+        link_or_button.click()
+    tab = opened.value
+    tab.wait_for_url(f"{site.url}/login?next={quote(page, safe='')}")
+    site.logged_in = True
+    tab.click("#in")
+    tab.wait_for_url(site.url + page)
+    expect(tab.locator("body")).to_have_text(LOGGED_IN)
+    expect(tab.locator("form, input, select, textarea, button, a")).to_have_count(0)
+    return tab
+
+
+def test_a_plain_form_sent_after_the_login_expired_keeps_its_text(context, site):
+    page = open_page(context, site, "/?month=2")
+    site.logged_in = False
+    page.fill("#note", "keep me")
+    page.click("#plain-other")
+    expect(message(page, "#plain")).to_contain_text(LOGGED_OUT)
+    link = message(page, "#plain").get_by_role("link", name="Log in")
+    expect(link).to_have_attribute("target", "_blank")
+    expect(link).to_have_attribute("href", "/login?next=%2Fstatic%2Flogged-in.html")
+    assert not site.received and site.health_requests == 1
+    assert page.url == f"{site.url}/?month=2" and page.input_value("#note") == "keep me"
+    log_in_from(context, site, link)
+    assert page.url == f"{site.url}/?month=2" and page.input_value("#note") == "keep me"
+    message(page, "#plain").get_by_role("button", name="Try again").click()
+    page.wait_for_url("**/other?sent=1")
+    assert site.received == [("/other-plain", {"note": "keep me", "act": "other"})]
+
+
+def test_after_the_login_the_forms_own_button_sends_it_once(context, page, site):
+    site.logged_in = False
+    page.fill("#note", "n")
+    page.click("#plain-keep")
+    log_in_from(context, site, message(page, "#plain").get_by_role("link", name="Log in"))
+    site.script = ["stay"]  # the page that sent stays, to be looked at
+    page.click("#plain-keep")
+    until(page, lambda: len(site.received) == 1)
+    expect(message(page, "#plain")).to_be_hidden()
+    page.wait_for_timeout(300)
+    assert site.received == [("/plain", {"note": "n", "act": "keep"})]
+
+
+def test_a_logged_out_toast_stays_after_log_in(context, page, site):
+    page.evaluate("document.querySelector('#plain [data-save-notice]').remove()")
+    site.logged_in = False
+    page.fill("#note", "n")
+    page.click("#plain-keep")
+    toast = page.locator("#request-feedback .toast--error")
+    expect(toast).to_contain_text(LOGGED_OUT)
+    log_in_from(context, site, toast.get_by_role("button", name="Log in"))
+    expect(toast).to_have_count(1)
+    assert not site.received
+    toast.get_by_role("button", name="Try again").click()
+    page.wait_for_url("**/other?sent=1")
+    assert site.received == [("/plain", {"note": "n", "act": "keep"})]
+
+
+def test_an_htmx_write_after_the_login_expired_is_not_sent(context, page, site):
+    page.on("dialog", lambda dialog: dialog.accept())
+    site.logged_in = False
+    page.fill("#memo", "m")
+    page.click("#hx-go")
+    toast = page.locator("#request-feedback .toast--error")
+    expect(toast).to_contain_text(LOGGED_OUT)
+    assert not site.received and page.input_value("#memo") == "m"
+    log_in_from(context, site, toast.get_by_role("button", name="Log in"))
+    toast.get_by_role("button", name="Try again").click()
+    page.wait_for_selector("#done")
+    expect(toast).to_have_count(0)
+    assert site.received == [("/hx", {"memo": "m", "act": "go"})]
+
+
+@pytest.mark.parametrize("health", [(401, {}), (303, {"Location": "/login"})], ids=["401", "redirect to login"])
+def test_a_health_check_behind_the_login_reads_logged_out(page, site, health):
+    site.health = health
+    page.fill("#note", "n")
+    page.click("#plain-keep")
+    expect(message(page, "#plain")).to_contain_text(LOGGED_OUT)
+    assert not site.received and page.input_value("#note") == "n"
+
+
+@pytest.mark.parametrize("kind", ["saving form", "tap"])
+def test_after_the_login_try_again_saves_once(context, page, site, kind):
+    """A plain and an htmx form: the tests above."""
+    site.logged_in = False
+    if kind == "tap":
+        page.evaluate("void tap('milk')")
+        path, box = "/api/tick", page.locator("#request-feedback .toast--error")
+        log_in, text = box.get_by_role("button", name="Log in"), "Not saved: you're logged out. milk went back."
+    else:
+        add(page)
+        path, box = "/api/add", message(page)
+        log_in, text = box.get_by_role("link", name="Log in"), "Not saved: you're logged out."
+        expect(log_in).to_have_attribute("target", "_blank")
+    expect(box).to_contain_text(f"{text} {COME_BACK}")
+    log_in_from(context, site, log_in)
+    assert page.url == f"{site.url}/" and len(site.sent(path)) == 1  # the refused one
+    expect(box).to_contain_text(f"{text} {COME_BACK}")
+    box.get_by_role("button", name="Try again").click()
+    wait(page, "async () => window.saved.length === 1")
+    expect(box).to_be_hidden()
+    page.wait_for_timeout(300)
+    assert len(site.sent(path)) == 2
+
+
+@pytest.mark.parametrize("kind", ["saving form", "plain form"])
+def test_the_login_ends_beside_the_scripts_wherever_they_are_served(context, site, kind):
+    site.static, site.version = "/own/files", "?v=9"
+    page = open_page(context, site)
+    site.logged_in = False
+    if kind == "plain form":
+        page.fill("#note", "n")
+        page.click("#plain-keep")
+        box = message(page, "#plain")
+    else:
+        add(page)
+        box = message(page)
+    log_in_from(context, site, box.get_by_role("link", name="Log in"), "/own/files/logged-in.html?v=9")
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_the_logged_in_page_needs_no_script(browser, site, scheme):
+    context = browser.new_context(java_script_enabled=False, color_scheme=scheme, is_mobile=True,
+                                  viewport={"width": 320, "height": 640})
+    try:
+        page = context.new_page()
+        page.goto(f"{site.url}/static/logged-in.html")
+        expect(page.locator("body")).to_have_text(LOGGED_IN)
+        expect(page).to_have_title("Logged in")  # no app's name
+        assert page.evaluate("document.scripts.length") == 0
+        assert page.evaluate("document.documentElement.scrollWidth") <= 320
+        dark_text = page.evaluate("getComputedStyle(document.body).color") == "rgb(0, 0, 0)"
+        assert dark_text is (scheme == "light")
+    finally:
+        context.close()
+
+
+def test_the_entrys_name_stands_before_the_come_back_sentence(page, site):
+    site.logged_in = False
+    page.evaluate("void saving.send({key: 'rent', url: '/api/level', body: {level: 9}, label: 'Rent $9'})")
+    expect(page.locator("#request-feedback .toast--error")).to_contain_text(
+        f"Not saved: you're logged out. Rent $9. {COME_BACK}")
 
 
 # ---------------------------------------------------------------- the saved copy and the lost save
