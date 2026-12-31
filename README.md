@@ -257,6 +257,17 @@ saving.refresh = () => {};                  // the app's redraw of what a lost a
   on the fields are locked. **`adds: false`:** the fields stay open, and Try again sends what they hold then, with a new
   id if that differs. After a save only fields that still hold what was sent are cleared. While an added entry is
   unsaved, another press or `send` under its key tries that one again: it never sends a second.
+- **A "log now" form** (one press records something new each time): add `data-save-refuse-unsaved` to its `<form>`.
+  Without it, a press while the form has an unsaved entry tries that entry again, so what was just pressed is never
+  recorded and the old entry's `saved` answers the press. With it, such a press or submit sends and stores nothing, and
+  the message reads "Not logged: try again or discard the unsaved one first." Try again and Discard are the way out. It
+  also holds for an entry another tab left, which the form then shows. Where the page doesn't know yet what the device
+  holds (right after a page load, or after another tab kept something under the key), the press waits for the store;
+  with no answer within `limits.store` the message says so, and nothing is sent. A press while the
+  entry is still being sent, also one carried over from an earlier page or another tab, counts as a second press of it,
+  as on any form: nothing more is sent, and the form shows "Connecting..." from `limits.notice` on. It is for
+  `saving.form` only. Known limits: with a store that never answers, the form takes no press; where the store can't be
+  read at all, a press goes by what the page and `localStorage` hold.
 - **Callbacks** also run for a "Try again", whose result nothing else reports. `saved` runs once the server has taken
   the entry; `refused` after the message stands and a tap has gone back. `discarded` runs after a confirmed Discard,
   and when the entry went in another tab, or while the browser kept this page for Back (discarded, saved or refused
@@ -371,7 +382,7 @@ keep it honest.
 
 0. `pwa-register.js` registers `/sw.js`, so serve your worker at that URL (a route that returns the file with
    `Service-Worker-Allowed: /` if it lives under `/static`).
-1. Precache every packaged static file at its versioned URL, for example `/static/js/ui.js?v=0.18.0` (the list is
+1. Precache every packaged static file at its versioned URL, for example `/static/js/ui.js?v=0.19.0` (the list is
    `htmx_foundation.static_paths()`), and your own HTMX copy. Do not rely on a CDN for a core script.
 2. Declare a cache version the command can bump: `const CACHE_NAME = "app-shell-v7";` or `const VERSION = "v7";`.
 3. Handle the claim request, or recovery after a first load does nothing:
@@ -380,7 +391,7 @@ keep it honest.
    drops packets otherwise holds a cached page for minutes. `sw-pages.js` does both:
 
    ```js
-   importScripts("/static/js/sw-pages.js?v=0.18.0");
+   importScripts("/static/js/sw-pages.js?v=0.19.0");
    const pages = self.foundationPages.create({cacheName: PAGES_CACHE, offlineUrl: OFFLINE_URL});
    self.addEventListener("fetch", (event) => {
      if (pages.handle(event)) return;  // before any return for a method other than GET

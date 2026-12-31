@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.19.0 - 2026-12-31
+
+On a form with `data-save-refuse-unsaved`, a press beside an unsaved entry sends nothing and says to try again or discard that entry first.
+
 ## v0.18.0 - 2026-12-30
 
 Add `htmx_foundation.public_fetch` (extra `requests`): fetch a typed address only from public hosts, at the address that was checked.

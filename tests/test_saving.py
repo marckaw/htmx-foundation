@@ -1618,6 +1618,140 @@ def test_a_swap_during_a_send_keeps_the_taps_state(page, site):
     site.gate.set()
 
 
+# ---------------------------------------------------------------- data-save-refuse-unsaved
+
+
+REFUSED = "Not logged: try again or discard the unsaved one first."
+REFUSING = (MAIN.replace('<form id="add">', '<form id="add" data-save-refuse-unsaved>')
+            .replace('<form id="level">', '<form id="level" data-save-refuse-unsaved>'))
+
+
+@pytest.fixture
+def refusing(page, site):
+    """The page's forms take no press over an unsaved entry."""
+    site.main = REFUSING
+    page.reload()
+    page.wait_for_function("() => window.saving && window.saved")
+    return page
+
+
+@pytest.mark.parametrize("way_out", ["Try again", "Discard"])
+def test_a_press_over_an_unsaved_entry_sends_nothing_and_says_so(refusing, site, way_out):
+    fail_add(refusing, site)
+    held = entry(refusing, "add")
+    refusing.click("#add-button")
+    expect(message(refusing)).to_contain_text(REFUSED)
+    expect(message(refusing)).to_have_attribute("role", "status")
+    refusing.evaluate("document.getElementById('add').requestSubmit()")
+    refusing.wait_for_timeout(300)
+    assert not site.received and entry(refusing, "add") == held
+    refusing.once("dialog", lambda dialog: dialog.accept())
+    refusing.click(f"#add button >> text={way_out}")
+    expect(message(refusing)).to_be_hidden()
+    add(refusing, "Tea", "2")
+    expected = ["Coffee", "Tea"] if way_out == "Try again" else ["Tea"]
+    wait(refusing, f"async () => window.saved.length === {len(expected)}")
+    assert [sent["what"] for _, sent in site.received] == expected
+
+
+def test_a_refused_value_can_still_be_changed_and_tried_again(refusing, site):
+    site.script = ["drop"] * 50
+    refusing.click("#level-button")
+    expect(message(refusing, "#level")).to_contain_text("Not saved")
+    site.script = []
+    refusing.fill("#level-input", "9")
+    refusing.click("#level-button")
+    expect(message(refusing, "#level")).to_contain_text(REFUSED)
+    refusing.wait_for_timeout(300)
+    assert not site.received
+    refusing.click("#level button >> text=Try again")
+    wait(refusing, "async () => window.saved.length === 1")
+    assert [sent["level"] for _, sent in site.received] == ["9"]
+
+
+def test_a_refusing_form_waits_for_the_refill_and_then_refuses(refusing, site, busy):
+    fail_add(refusing, site)
+    busy.evaluate(HOLD_STORE)
+    refusing.reload()
+    refusing.wait_for_function("() => window.saving && window.saved")
+    add(refusing, "Tea", "2")
+    refusing.wait_for_timeout(200)
+    assert not site.received
+    expect(message(refusing)).to_be_hidden()
+    busy.evaluate("letGo()")
+    expect(message(refusing)).to_contain_text(f"{REFUSED} Coffee $4.50")  # the form shows what was typed since
+    refusing.wait_for_timeout(300)
+    assert not site.received and entry(refusing, "add")["body"]["what"] == "Coffee"
+
+
+def test_a_refusing_form_sends_nothing_while_the_store_does_not_answer(refusing, site, busy):
+    fail_add(refusing, site)
+    busy.evaluate(HOLD_STORE)
+    refusing.reload()
+    refusing.wait_for_function("() => window.saving && window.saved")
+    refusing.evaluate("saving.limits.store = 200")
+    add(refusing, "Tea", "2")
+    expect(message(refusing)).to_have_text("Not logged: this device didn't answer in time. Press again.")
+    refusing.wait_for_timeout(300)
+    assert not site.received
+    busy.evaluate("letGo()")
+    expect(message(refusing)).to_contain_text("Not saved: no connection. Coffee $4.50")
+    assert not site.received and entry(refusing, "add")["body"]["what"] == "Coffee"
+
+
+def test_a_press_over_another_tabs_unsaved_entry_shows_it_and_sends_nothing(refusing, site, context):
+    other = open_page(context, site)
+    fail_add(refusing, site)
+    held = entry(refusing, "add")
+    add(other, "Tea", "2")
+    expect(message(other)).to_contain_text(f"{REFUSED} Coffee $4.50")
+    other.wait_for_timeout(300)
+    assert not site.received and entry(other, "add") == held
+    other.click("#add button >> text=Try again")
+    expect(message(refusing)).to_be_hidden()
+    assert [sent["what"] for _, sent in site.received] == ["Coffee"]
+    assert other.input_value("#what") == "Tea" and not other.errors
+
+
+def test_a_press_while_another_tab_sends_adds_nothing(refusing, site, context):
+    other = open_page(context, site)
+    patient(other)
+    patient(refusing)
+    site.script = ["hold"]
+    add(refusing)
+    until(refusing, lambda: len(site.received) == 1)
+    add(other, "Tea", "2")
+    other.wait_for_timeout(300)
+    site.gate.set()
+    wait(refusing, "async () => window.saved.length === 1")
+    wait(other, "async () => saving.idle()")
+    assert [sent["what"] for _, sent in site.received] == ["Coffee"]
+    assert other.input_value("#what") == "Tea" and not other.errors
+
+
+def test_a_refusing_form_with_nothing_unsaved_takes_the_press_at_once(refusing, site):
+    wait(refusing, "async () => saving.idle()")  # the device has been read
+    for what in ("Coffee", "Tea"):  # also after a save
+        # What the fields hold at the press is sent, and a copy is on the device before the submit event is over.
+        assert refusing.evaluate("""(what) => {
+          const form = document.getElementById('add');
+          form.what.value = what;
+          form.requestSubmit();
+          form.reset();
+          return localStorage.getItem('saving:entry:add') !== null;
+        }""", what)
+        wait(refusing, f"async () => window.saved.includes('{what}')")
+    assert [sent["what"] for _, sent in site.received] == ["Coffee", "Tea"]
+
+
+def test_a_form_without_the_attribute_tries_its_unsaved_entry_on_a_press(page, site):
+    fail_add(page, site)
+    page.click("#add-button")
+    wait(page, "async () => window.saved.length === 1")
+    assert [sent["what"] for _, sent in site.received] == ["Coffee"]
+    expect(message(page)).to_be_hidden()
+
+
 # ---------------------------------------------------------------- what the app is told, and one key shared
 
 

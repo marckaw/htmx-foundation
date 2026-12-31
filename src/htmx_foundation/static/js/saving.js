@@ -12,9 +12,17 @@
     unseen: "the server refused it", // on a page that doesn't show the entry
   };
   const COME_BACK = "Log in, then come back here and try again."; // under a "Log in" that opened a new tab
+  // A form with this attribute sends no press while it has an unsaved entry: on a "log now" form that press would
+  // only send the old one again, and the new one would never be recorded.
+  const REFUSE = "data-save-refuse-unsaved";
+  const REFUSED = "Not logged: try again or discard the unsaved one first.";
+  const UNREAD = "Not logged: this device didn't answer in time. Press again.";
   const jobs = new Map(); // key -> job being sent, or not saved, on this page
   const failedTaps = new Map(); // key -> tap that went back
   const registered = new WeakSet(); // forms
+  // Keys under which the device was read and held nothing, and no entry that isn't in `jobs` has been seen since: a
+  // press on a REFUSE form then needs no read, and goes out within its submit event, as on any form.
+  const bare = new Set();
   const forms = new Map(); // key -> {options, before: its fields as registered} of the form last registered for it
   const waiters = []; // idle()
   let tapToast = null;
@@ -185,7 +193,9 @@
       for (const entry of await transact("readonly", (store) => store.getAll())) entries.set(entry.key, entry);
     } catch { if (sure) return null; }
     for (const entry of slots()) entries.set(entry.key, entry);
-    return [...entries.values()].filter((entry) => entry.key.startsWith(prefix) && !gone.has(entry.id));
+    const found = [...entries.values()].filter((entry) => entry.key.startsWith(prefix) && !gone.has(entry.id));
+    for (const { key } of found) if (!jobs.has(key)) bare.delete(key); // one that no job here holds
+    return found;
   }
   // Takes everything under `key` off the device.
   const wipe = (key) => transact("readwrite", (store) => {
@@ -336,7 +346,8 @@
     }
   }
 
-  function render(job) {
+  // `refused`: a press was just turned down, on a form that has REFUSE.
+  function render(job, refused = false) {
     if (job.tap) return;
     if (job.loose) return line();
     const failed = job.state === "failed";
@@ -347,7 +358,7 @@
       { label: "Discard", onClick: () => discard(job) },
     ];
     const what = job.apart && job.adds ? ` ${job.label}` : ""; // the form shows something else
-    show(job, `Not saved: ${REASONS[job.reason]}.${what}`,
+    show(job, `${refused ? REFUSED : `Not saved: ${REASONS[job.reason]}.`}${what}`,
       job.reason === "login" ? [login, ...actions] : actions, comeBack(job.reason));
   }
 
@@ -535,7 +546,10 @@
         job.options.paint(job.confirmed.state);
         renderTaps();
       } else {
-        if (job.loose) jobs.delete(job.key); // from here on one of the entries the line names
+        if (job.loose) { // from here on one of the entries the line names
+          jobs.delete(job.key);
+          bare.delete(job.key);
+        }
         render(job);
       }
     }
@@ -644,6 +658,34 @@
     attach(options, entry, now !== before && now !== JSON.stringify(entry.fields));
   }
 
+  // Whether a press on a form that has REFUSE is known to go out without asking the device.
+  function free(key) {
+    const job = jobs.get(key);
+    return job ? job.state !== "failed" : bare.has(key) && !slot(key); // a slot: another tab's press, just now
+  }
+
+  // Whether this press on a form that has REFUSE must send nothing; its notice then says why. A send under way takes
+  // it as any second press. Where the page holds no entry the device is asked: it may not have been read yet, or
+  // another tab may have left one, which the form then shows.
+  async function refuses(options) {
+    if (!jobs.has(options.key)) {
+      const entries = await within(stored(options.key));
+      if (!jobs.has(options.key)) { // taken meanwhile by the refill, or by another press
+        if (!entries) {
+          fill(options.notice, UNREAD);
+          return true;
+        }
+        const entry = entries.find(({ key }) => key === options.key);
+        if (entry) refill(entry);
+        else bare.add(options.key);
+      }
+    }
+    const job = jobs.get(options.key);
+    if (job?.state !== "failed") return false;
+    render(job, true);
+    return true;
+  }
+
   function form(element, options) {
     if (registered.has(element)) return;
     registered.add(element);
@@ -662,6 +704,7 @@
     element.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (reading) await reading;
+      if (element.hasAttribute(REFUSE) && !free(own.key) && await refuses(own)) return;
       send(own);
     });
     forms.set(own.key, { options: own, before: JSON.stringify(own.fields()) });
@@ -670,7 +713,10 @@
       const entry = entries.find(({ key }) => key === own.key);
       if (!element.isConnected) return; // redrawn away: the new form reads for itself
       if (entry) refill(entry);
-      else attach(own); // a press meanwhile, held up by nothing
+      else {
+        bare.add(own.key);
+        attach(own); // a press meanwhile, held up by nothing
+      }
     }));
   }
 
@@ -739,6 +785,7 @@
     if (channel) return;
     channel = new BroadcastChannel("saving");
     channel.onmessage = ({ data: { key, id, outcome, by } }) => {
+      if (by) bare.delete(key); // another tab keeps an entry there
       if (!outcome) return recheck(undefined, by && key);
       gone.add(id);
       const job = jobs.get(key);
@@ -755,6 +802,7 @@
   // stand there to be sent a second time.
   window.addEventListener("pageshow", (event) => {
     if (!event.persisted) return;
+    bare.clear(); // what other tabs kept meanwhile was not heard of
     listen();
     holdPresses(recheck("discarded").then(carryOn));
   });
