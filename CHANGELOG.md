@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.18.0 - 2026-12-30
+
+Add `htmx_foundation.public_fetch` (extra `requests`): fetch a typed address only from public hosts, at the address that was checked.
+
 ## v0.17.0 - 2026-12-30
 
 A plain form sent after the login expired no longer loses its text, and no "Log in" or "Open" in a message leaves the

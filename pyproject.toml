@@ -19,12 +19,14 @@ dependencies = ["jinja2", "starlette"]
 
 [project.optional-dependencies]
 testing = ["playwright"]
+# urllib3 before 2.8.1 can unpack a compressed answer far past public_fetch's size cap.
+requests = ["requests>=2.34", "urllib3>=2.8.1"]
 
 [project.scripts]
 htmx-foundation = "htmx_foundation.cli:main"
 
 [dependency-groups]
-dev = ["fastapi", "httpx2", "itsdangerous", "playwright", "pytest", "ruff"]
+dev = ["htmx-foundation[requests]", "fastapi", "httpx2", "itsdangerous", "playwright", "pytest", "ruff"]
 
 [build-system]
 requires = ["hatchling"]

@@ -12,9 +12,11 @@ The package serves the files itself, so upgrading is a version bump, and a comma
 still matches.
 
 Requires Python 3.12 or newer. Dependencies: `jinja2`, `starlette`. HTMX is not included; serve your own copy.
+The guard on addresses the user types also needs `requests` (see "Addresses the user types").
 
 ```
 pip install htmx-foundation
+pip install "htmx-foundation[requests]"  # requests, for the guard on typed addresses
 pip install "htmx-foundation[testing]"   # Playwright, for the test helpers
 ```
 
@@ -331,6 +333,37 @@ A connection lost while a plain form's own POST is out is the worker's part (PWA
 - `safe_return_path(value, prefixes, default)`: `value` if it is a same-origin path under one of `prefixes` (`"/"` allows
   any), else `default`: for a `next` after login.
 
+## Addresses the user types
+
+An app that fetches an address a user typed, or one it stored, can be made to read its own network.
+`htmx_foundation.public_fetch` (extra `requests`) reads only http and https addresses on public hosts.
+
+```python
+from htmx_foundation import public_fetch
+
+link = public_fetch.typed_link(text).geturl()   # "Example.org/a" -> "https://example.org/a"
+response = public_fetch.get(link, user_agent="notes/1.0", headers={"Accept": "text/calendar"})
+response.raise_for_status()
+```
+
+- `get(url, *, user_agent, headers=None, allow_private=False, max_bytes, timeout_s, deadline_s)` returns a
+  `requests.Response` with the body already read and unpacked; `response.url` is where redirects ended. The connection
+  goes to the address that was checked, on every redirect, so a name that answers differently the second time (DNS
+  rebinding) doesn't get past. Defaults: `MAX_BODY_BYTES` (of the unpacked body, on every redirect too), `TIMEOUT_S`
+  (one connect or read) and `DEADLINE_S` (the whole fetch).
+- It raises `Refused`, whose message is for the user and names the host at most (`TooLarge`, a subclass, for the size
+  cap), or a `requests.RequestException`, whose message holds the whole address (`requests.Timeout` past the deadline,
+  which names the host only). `Refused` is a `ValueError`.
+- `allow_private=True` admits private addresses. Leave it to the operator, off by default.
+- Proxy, netrc and CA bundle settings in the environment (`HTTP_PROXY`, `REQUESTS_CA_BUNDLE` and the like) are ignored.
+- The deadline does not cut a DNS lookup short.
+- `check_url(url, allow_private=False)` checks an address for a request the module doesn't make, such as a browser's
+  (Playwright's `page.route`). That request resolves the name again, so DNS rebinding gets past it. Playwright
+  also doesn't call a route handler for a redirect's target, so the handler can't check where a redirect goes.
+- `typed_link(text)` puts what the user typed into one form, and raises `ValueError` with a message for the user.
+  `host_key(url)` is a link's host without "www.".
+- A test substitutes `public_fetch.get`; `requests.get` is not called.
+
 ## PWA rules
 
 You own the manifest and the service worker. The package ships the files your worker must cache and the checks that
@@ -338,7 +371,7 @@ keep it honest.
 
 0. `pwa-register.js` registers `/sw.js`, so serve your worker at that URL (a route that returns the file with
    `Service-Worker-Allowed: /` if it lives under `/static`).
-1. Precache every packaged static file at its versioned URL, for example `/static/js/ui.js?v=0.17.0` (the list is
+1. Precache every packaged static file at its versioned URL, for example `/static/js/ui.js?v=0.18.0` (the list is
    `htmx_foundation.static_paths()`), and your own HTMX copy. Do not rely on a CDN for a core script.
 2. Declare a cache version the command can bump: `const CACHE_NAME = "app-shell-v7";` or `const VERSION = "v7";`.
 3. Handle the claim request, or recovery after a first load does nothing:
@@ -347,7 +380,7 @@ keep it honest.
    drops packets otherwise holds a cached page for minutes. `sw-pages.js` does both:
 
    ```js
-   importScripts("/static/js/sw-pages.js?v=0.17.0");
+   importScripts("/static/js/sw-pages.js?v=0.18.0");
    const pages = self.foundationPages.create({cacheName: PAGES_CACHE, offlineUrl: OFFLINE_URL});
    self.addEventListener("fetch", (event) => {
      if (pages.handle(event)) return;  // before any return for a method other than GET
